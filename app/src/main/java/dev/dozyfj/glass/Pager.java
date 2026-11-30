@@ -15,6 +15,7 @@ final class Pager extends HorizontalScrollView {
     final LinearLayout row;
     Listener listener;
     private int page;
+    private boolean flung;
 
     Pager(Context context) {
         super(context);
@@ -67,6 +68,7 @@ final class Pager extends HorizontalScrollView {
         if (width == 0) {
             return;
         }
+        flung = true;
         int current = Math.round((float) getScrollX() / width);
         if (velocityX > 800) {
             current = (int) Math.floor((float) getScrollX() / width) + 1;
@@ -78,16 +80,13 @@ final class Pager extends HorizontalScrollView {
 
     @Override
     public boolean onTouchEvent(MotionEvent event) {
+        flung = false;
         boolean handled = super.onTouchEvent(event);
         int action = event.getActionMasked();
-        if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
-            // Если не было «броска» — доводим до ближайшей страницы.
-            postDelayed(() -> {
-                int width = getWidth();
-                if (width > 0 && getScrollX() % width != 0) {
-                    setPage(Math.round((float) getScrollX() / width), true);
-                }
-            }, 60);
+        int width = getWidth();
+        // При броске цель уже выбрана в fling; при медленном свайпе выбираем ближайшую страницу.
+        if (!flung && width > 0 && (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL)) {
+            setPage(Math.round((float) getScrollX() / width), true);
         }
         return handled;
     }

@@ -65,8 +65,6 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import java.text.SimpleDateFormat;
-import java.time.LocalDate;
-import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
@@ -107,8 +105,9 @@ public final class LauncherActivity extends Activity {
     private static final int REQ_CONFIGURE_WIDGET = 12;
     private LinearLayout dock;
     private LinearLayout clockWidget;
-    private LinearLayout calendarWidget;
-    private LocalDate calendarDate;
+    private FrameLayout content;
+    private LinearLayout navigationDock;
+    private ScrollView foldersPane;
     private TextView nextAlarm;
     private ClipDrawable batteryFill;
     private TextView statusBattery;
@@ -123,7 +122,6 @@ public final class LauncherActivity extends Activity {
             if (Intent.ACTION_BATTERY_CHANGED.equals(intent.getAction())) {
                 updateBattery(intent);
             } else {
-                updateCalendar();
                 updateNextAlarm();
             }
         }
@@ -199,7 +197,6 @@ public final class LauncherActivity extends Activity {
     protected void onStart() {
         super.onStart();
         IntentFilter status = new IntentFilter(Intent.ACTION_BATTERY_CHANGED);
-        status.addAction(Intent.ACTION_DATE_CHANGED);
         status.addAction(Intent.ACTION_TIME_CHANGED);
         status.addAction(Intent.ACTION_TIMEZONE_CHANGED);
         status.addAction(AlarmManager.ACTION_NEXT_ALARM_CLOCK_CHANGED);
@@ -229,7 +226,6 @@ public final class LauncherActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
-        updateCalendar();
         updateNextAlarm();
         offerDefaultLauncher();
     }
@@ -241,13 +237,7 @@ public final class LauncherActivity extends Activity {
         dismissPopup();
         closeSheet();
         closeFolder();
-        if (drawerOpen) {
-            closeDrawer();
-        } else if (editingDesktop) {
-            setDesktopEditing(false);
-        } else if (pager != null && pager.page() != 0) {
-            pager.setPage(0, true);
-        }
+        showHome();
     }
 
     @Override
@@ -260,6 +250,8 @@ public final class LauncherActivity extends Activity {
             closeFolder();
         } else if (drawerOpen) {
             closeDrawer();
+        } else if (foldersPane != null) {
+            closeFoldersPane();
         } else if (editingDesktop) {
             setDesktopEditing(false);
         }
@@ -270,6 +262,8 @@ public final class LauncherActivity extends Activity {
 
     private void build() {
         root = new FrameLayout(this);
+        content = new FrameLayout(this);
+        root.addView(content, new FrameLayout.LayoutParams(-1, -1));
         setContentView(root);
         WindowInsetsController controller = getWindow().getInsetsController();
         if (controller != null) {
@@ -280,17 +274,20 @@ public final class LauncherActivity extends Activity {
             android.graphics.Insets bars = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
             insetTop = bars.top;
             insetBottom = bars.bottom;
-            home.setPadding(glass.dp(18), insetTop + glass.dp(26), glass.dp(18), insetBottom + glass.dp(14));
+            layoutNavigationDock();
+            if (foldersPane != null) {
+                foldersPane.setPadding(glass.dp(18), insetTop + glass.dp(18), glass.dp(18), glass.dp(16));
+            }
             if (drawer != null) {
                 drawer.setPadding(0, insetTop + glass.dp(8), 0, 0);
-                drawerGrid.setPadding(glass.dp(10), glass.dp(4), glass.dp(10), insetBottom + glass.dp(16));
+                drawerGrid.setPadding(glass.dp(10), glass.dp(4), glass.dp(10), glass.dp(16));
             }
             return insets;
         });
 
         home = new LinearLayout(this);
         home.setOrientation(LinearLayout.VERTICAL);
-        root.addView(home, new FrameLayout.LayoutParams(-1, -1));
+        content.addView(home, new FrameLayout.LayoutParams(-1, -1));
 
         buildClockWidget();
         editDone = actionButton("Готово", () -> setDesktopEditing(false));
@@ -322,11 +319,12 @@ public final class LauncherActivity extends Activity {
         // Док.
         dock = new LinearLayout(this);
         dock.setGravity(Gravity.CENTER);
-        dock.setPadding(glass.dp(10), glass.dp(10), glass.dp(10), glass.dp(10));
+        dock.setPadding(glass.dp(10), glass.dp(4), glass.dp(10), glass.dp(4));
         dock.setBackground(glass.panel(32));
         home.addView(dock, new LinearLayout.LayoutParams(-1, -2));
 
         buildDrawer();
+        buildNavigationDock();
         buildDragBar();
 
         GestureDetector gestures = new GestureDetector(this, new GestureDetector.SimpleOnGestureListener() {
@@ -360,7 +358,7 @@ public final class LauncherActivity extends Activity {
 
     @Override
     public boolean dispatchTouchEvent(MotionEvent event) {
-        if (!drawerOpen && sheet == null && folderOverlay == null && !dragging && !holdingTile && homeGestures != null) {
+        if (!drawerOpen && foldersPane == null && sheet == null && folderOverlay == null && !dragging && !holdingTile && homeGestures != null) {
             homeGestures.onTouchEvent(event);
         }
         return super.dispatchTouchEvent(event);
@@ -456,7 +454,7 @@ public final class LauncherActivity extends Activity {
         });
         handle.setOnClickListener(v -> closeDrawer());
         column.addView(drawerGrid, new LinearLayout.LayoutParams(-1, 0, 1f));
-        root.addView(drawer, new FrameLayout.LayoutParams(-1, -1));
+        content.addView(drawer, new FrameLayout.LayoutParams(-1, -1));
         drawer.setOnTouchListener((v, event) -> closeGesture.onTouchEvent(event));
     }
 
@@ -464,24 +462,23 @@ public final class LauncherActivity extends Activity {
 
     private void buildClockWidget() {
         clockWidget = new LinearLayout(this);
-        clockWidget.setGravity(Gravity.CENTER_VERTICAL);
-        clockWidget.setPadding(glass.dp(14), glass.dp(10), glass.dp(10), glass.dp(10));
+        clockWidget.setOrientation(LinearLayout.VERTICAL);
+        clockWidget.setGravity(Gravity.CENTER_HORIZONTAL);
+        clockWidget.setPadding(glass.dp(14), glass.dp(10), glass.dp(14), glass.dp(10));
         clockWidget.setBackground(glass.panel(26));
         home.addView(clockWidget, new LinearLayout.LayoutParams(-1, -2));
 
-        LinearLayout timeColumn = new LinearLayout(this);
-        timeColumn.setOrientation(LinearLayout.VERTICAL);
-        clockWidget.addView(timeColumn, new LinearLayout.LayoutParams(0, -2, 1f));
         TextClock clock = new TextClock(this);
         clock.setFormat24Hour("HH:mm");
         clock.setFormat12Hour("h:mm");
         clock.setMaxLines(1);
         clock.setAutoSizeTextTypeUniformWithConfiguration(22, 54, 1, android.util.TypedValue.COMPLEX_UNIT_SP);
         clock.setTextColor(glass.ink());
+        clock.setGravity(Gravity.CENTER);
         clock.setTypeface(android.graphics.Typeface.create("sans-serif-light", android.graphics.Typeface.NORMAL));
         clock.setIncludeFontPadding(false);
         clock.setOnClickListener(v -> startSafely(new Intent(android.provider.AlarmClock.ACTION_SHOW_ALARMS)));
-        timeColumn.addView(clock, new LinearLayout.LayoutParams(-1, glass.dp(60)));
+        clockWidget.addView(clock, new LinearLayout.LayoutParams(-1, glass.dp(60)));
 
         TextClock date = new TextClock(this);
         date.setFormat24Hour("EEEE, d MMMM");
@@ -489,14 +486,15 @@ public final class LauncherActivity extends Activity {
         date.setTextSize(14);
         date.setTextColor(glass.ink());
         date.setMaxLines(2);
+        date.setGravity(Gravity.CENTER);
         date.setOnClickListener(v -> openCalendar());
-        timeColumn.addView(date);
+        clockWidget.addView(date);
 
         nextAlarm = glass.text("", 11, glass.muted(), false);
         nextAlarm.setSingleLine(true);
         nextAlarm.setEllipsize(TextUtils.TruncateAt.END);
         nextAlarm.setVisibility(View.GONE);
-        timeColumn.addView(nextAlarm, margins(0, 4, 0, 0));
+        clockWidget.addView(nextAlarm, margins(0, 4, 0, 0));
 
         GradientDrawable track = new GradientDrawable();
         track.setCornerRadius(glass.dp(4));
@@ -507,60 +505,122 @@ public final class LauncherActivity extends Activity {
         batteryTrack.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         batteryFill = new ClipDrawable(new ColorDrawable(glass.accent()), Gravity.LEFT, ClipDrawable.HORIZONTAL);
         batteryTrack.setForeground(batteryFill);
-        timeColumn.addView(batteryTrack, margins(0, 8, 0, 0, -1, 5));
+        clockWidget.addView(batteryTrack, margins(0, 8, 0, 0, -1, 5));
 
-        calendarWidget = new LinearLayout(this);
-        calendarWidget.setOrientation(LinearLayout.VERTICAL);
-        calendarWidget.setPadding(glass.dp(5), glass.dp(5), glass.dp(5), glass.dp(5));
-        calendarWidget.setBackground(glass.ripple(glass.panel(16)));
-        calendarWidget.setOnClickListener(v -> openCalendar());
-        clockWidget.addView(calendarWidget, margins(8, 0, 0, 0, glass.dp(124), -2));
     }
 
     private void openCalendar() {
         startSafely(new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_APP_CALENDAR));
     }
 
-    private void updateCalendar() {
-        LocalDate today = LocalDate.now();
-        if (today.equals(calendarDate)) {
+    private void buildNavigationDock() {
+        navigationDock = new LinearLayout(this);
+        navigationDock.setGravity(Gravity.CENTER_VERTICAL);
+        navigationDock.setPadding(glass.dp(6), 0, glass.dp(6), 0);
+        navigationDock.setBackground(glass.panel(24));
+
+        LinearLayout left = new LinearLayout(this);
+        navigationDock.addView(left, new LinearLayout.LayoutParams(0, -1, 1f));
+        addNavigationButton(left, "Главная", false, this::showHome);
+
+        LinearLayout center = new LinearLayout(this);
+        navigationDock.addView(center, new LinearLayout.LayoutParams(glass.dp(94), -1));
+        addNavigationButton(center, "Все приложения", true, () -> openDrawer(false));
+
+        LinearLayout right = new LinearLayout(this);
+        navigationDock.addView(right, new LinearLayout.LayoutParams(0, -1, 1f));
+        addNavigationButton(right, "Поиск", false, () -> openDrawer(true));
+        addNavigationButton(right, "Папки", false, this::openFoldersPane);
+
+        root.addView(navigationDock, new FrameLayout.LayoutParams(-1, glass.dp(54), Gravity.BOTTOM));
+        layoutNavigationDock();
+    }
+
+    private void addNavigationButton(LinearLayout group, String label, boolean primary, Runnable action) {
+        TextView button = glass.text(label, 11, primary ? glass.onAccentContainer() : glass.ink(), true);
+        button.setGravity(Gravity.CENTER);
+        button.setMaxLines(2);
+        button.setBackground(glass.ripple(primary ? glass.accentPill() : null));
+        if ("Поиск".equals(label)) {
+            Drawable icon = getDrawable(android.R.drawable.ic_menu_search).mutate();
+            icon.setTint(glass.ink());
+            icon.setBounds(0, 0, glass.dp(18), glass.dp(18));
+            button.setCompoundDrawables(null, icon, null, null);
+        }
+        button.setOnClickListener(v -> action.run());
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(0, glass.dp(44), 1f);
+        params.gravity = Gravity.CENTER_VERTICAL;
+        group.addView(button, params);
+    }
+
+    private void layoutNavigationDock() {
+        if (navigationDock == null) {
             return;
         }
-        calendarDate = today;
-        Locale russian = Locale.forLanguageTag("ru");
-        String title = today.format(DateTimeFormatter.ofPattern("LLLL yyyy", russian));
-        calendarWidget.setContentDescription("Календарь · " + today.format(DateTimeFormatter.ofPattern("d MMMM yyyy", russian)));
-        calendarWidget.removeAllViews();
-        TextView month = glass.text(title, 11, glass.ink(), true);
-        month.setGravity(Gravity.CENTER);
-        month.setSingleLine(true);
-        calendarWidget.addView(month, margins(0, 0, 0, 3));
-        LinearLayout weekdays = new LinearLayout(this);
-        calendarWidget.addView(weekdays);
-        for (String weekday : new String[]{"Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"}) {
-            addCalendarCell(weekdays, weekday, false, true);
+        FrameLayout.LayoutParams dockParams = (FrameLayout.LayoutParams) navigationDock.getLayoutParams();
+        dockParams.setMargins(glass.dp(18), 0, glass.dp(18), insetBottom + glass.dp(8));
+        navigationDock.setLayoutParams(dockParams);
+        FrameLayout.LayoutParams contentParams = (FrameLayout.LayoutParams) content.getLayoutParams();
+        contentParams.bottomMargin = editingDesktop ? 0 : dockParams.height + dockParams.bottomMargin;
+        content.setLayoutParams(contentParams);
+        home.setPadding(glass.dp(18), insetTop + glass.dp(26), glass.dp(18),
+                editingDesktop ? insetBottom + glass.dp(14) : glass.dp(6));
+    }
+
+    private void showHome() {
+        closeFoldersPane();
+        closeDrawer();
+        if (editingDesktop) {
+            setDesktopEditing(false);
         }
-        int offset = today.withDayOfMonth(1).getDayOfWeek().getValue() - 1;
-        for (int week = 0; week < 6; week++) {
-            LinearLayout row = new LinearLayout(this);
-            calendarWidget.addView(row);
-            for (int column = 0; column < 7; column++) {
-                int day = week * 7 + column - offset + 1;
-                String label = day >= 1 && day <= today.lengthOfMonth() ? String.valueOf(day) : "";
-                addCalendarCell(row, label, day == today.getDayOfMonth(), false);
-            }
+        if (pager.page() != 0) {
+            pager.setPage(0, true);
         }
     }
 
-    private void addCalendarCell(LinearLayout row, String label, boolean today, boolean weekday) {
-        int color = today ? glass.onAccentContainer() : weekday ? glass.muted() : glass.ink();
-        TextView cell = glass.text(label, 10, color, today);
-        cell.setGravity(Gravity.CENTER);
-        cell.setSingleLine(true);
-        if (today) {
-            cell.setBackground(glass.accentPill());
+    private void openFoldersPane() {
+        if (foldersPane != null) {
+            return;
         }
-        row.addView(cell, new LinearLayout.LayoutParams(0, glass.dp(15), 1f));
+        closeDrawer();
+        foldersPane = new ScrollView(this);
+        foldersPane.setFillViewport(true);
+        foldersPane.setBackground(glass.panel(28));
+        foldersPane.setPadding(glass.dp(18), insetTop + glass.dp(18), glass.dp(18), glass.dp(16));
+
+        LinearLayout list = new LinearLayout(this);
+        list.setOrientation(LinearLayout.VERTICAL);
+        foldersPane.addView(list, new ScrollView.LayoutParams(-1, -2));
+        list.addView(glass.text("Папки", 24, glass.ink(), true), margins(0, 0, 0, 12));
+        boolean hasFolders = false;
+        for (Desktop.Item folder : desktop.items) {
+            if (folder.type != Desktop.FOLDER) {
+                continue;
+            }
+            hasFolders = true;
+            String name = folder.title == null ? "Папка" : folder.title;
+            TextView entry = glass.text(name, 16, glass.ink(), true);
+            entry.setGravity(Gravity.CENTER_VERTICAL);
+            entry.setPadding(glass.dp(14), 0, glass.dp(14), 0);
+            entry.setBackground(glass.ripple(glass.pill()));
+            entry.setOnClickListener(v -> {
+                closeFoldersPane();
+                pager.setPage(folder.page, false);
+                openFolder(folder);
+            });
+            list.addView(entry, margins(0, 0, 0, 8, -1, 48));
+        }
+        if (!hasFolders) {
+            list.addView(glass.text("На рабочем столе пока нет папок", 15, glass.muted(), false));
+        }
+        content.addView(foldersPane, new FrameLayout.LayoutParams(-1, -1));
+    }
+
+    private void closeFoldersPane() {
+        if (foldersPane != null) {
+            content.removeView(foldersPane);
+            foldersPane = null;
+        }
     }
 
     private void buildStatusBar() {
@@ -577,7 +637,7 @@ public final class LauncherActivity extends Activity {
         statusBar.addView(time, new LinearLayout.LayoutParams(0, -2, 1f));
         statusBattery = glass.text("Заряд —", 14, glass.ink(), true);
         statusBar.addView(statusBattery);
-        home.addView(statusBar, margins(0, 10, 0, 10, -1, 36));
+        home.addView(statusBar, margins(0, 4, 0, 6, -1, 32));
     }
 
     private void addEditAction(String label, Runnable action) {
@@ -592,6 +652,8 @@ public final class LauncherActivity extends Activity {
         clockWidget.setVisibility(editing ? View.GONE : View.VISIBLE);
         editDone.setVisibility(editing ? View.VISIBLE : View.GONE);
         statusBar.setVisibility(editing ? View.GONE : View.VISIBLE);
+        navigationDock.setVisibility(editing ? View.GONE : View.VISIBLE);
+        layoutNavigationDock();
         updateEditingActions();
     }
 
@@ -730,21 +792,22 @@ public final class LauncherActivity extends Activity {
     private void renderDock() {
         dock.removeAllViews();
         List<Apps.App> docked = apps.resolve(DOCK);
+        int shortcutSize = Math.min(iconSize(), glass.dp(40));
         for (Apps.App app : docked) {
             ImageView icon = new ImageView(this);
-            bindIcon(icon, app, iconSize());
+            bindIcon(icon, app, shortcutSize);
             icon.setContentDescription(app.label);
             icon.setBackground(glass.ripple(null));
             DragInfo info = new DragInfo();
             info.appKey = app.key;
             info.fromDock = true;
             icon.setOnTouchListener(new TileTouch(app, info));
-            dock.addView(icon, new LinearLayout.LayoutParams(0, iconSize() + glass.dp(8), 1f));
+            dock.addView(icon, new LinearLayout.LayoutParams(0, shortcutSize + glass.dp(4), 1f));
         }
         if (docked.isEmpty()) {
             TextView hint = glass.text("Перетащите сюда приложение", 13, glass.muted(), false);
             hint.setGravity(Gravity.CENTER);
-            dock.addView(hint, new LinearLayout.LayoutParams(-1, iconSize()));
+            dock.addView(hint, new LinearLayout.LayoutParams(-1, shortcutSize));
         }
         dock.setOnDragListener(this::onDockDrag);
     }
@@ -1597,7 +1660,19 @@ public final class LauncherActivity extends Activity {
     // region Меню приложений
 
     private void openDrawer(boolean focusSearch) {
-        if (drawerOpen || editingDesktop) {
+        if (editingDesktop) {
+            return;
+        }
+        closeFoldersPane();
+        if (drawerOpen) {
+            if (focusSearch) {
+                focusDrawerSearch();
+            } else {
+                hideKeyboard();
+                search.clearFocus();
+                search.setText("");
+                drawerGrid.setSelection(0);
+            }
             return;
         }
         drawerOpen = true;
@@ -1610,9 +1685,17 @@ public final class LauncherActivity extends Activity {
         home.animate().alpha(0f).scaleX(0.94f).scaleY(0.94f).setDuration(260).start();
         animateBlur(true);
         if (focusSearch) {
-            search.requestFocus();
-            main.postDelayed(() -> getSystemService(InputMethodManager.class).showSoftInput(search, 0), 150);
+            focusDrawerSearch();
         }
+    }
+
+    private void focusDrawerSearch() {
+        search.requestFocus();
+        main.postDelayed(() -> {
+            if (drawerOpen && search.hasFocus()) {
+                getSystemService(InputMethodManager.class).showSoftInput(search, 0);
+            }
+        }, 150);
     }
 
     private void closeDrawer() {
@@ -2026,7 +2109,7 @@ public final class LauncherActivity extends Activity {
         drawer.setBackground(glass.panel(34));
         clockWidget.setBackground(glass.panel(26));
         statusBar.setBackground(glass.ripple(glass.pill()));
-        calendarWidget.setBackground(glass.ripple(glass.panel(16)));
+        navigationDock.setBackground(glass.panel(24));
         editActions.setBackground(glass.panel(24));
         search.setBackground(glass.pill());
     }
