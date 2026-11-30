@@ -77,6 +77,10 @@ final class Glass {
 
     /** Панель «жидкого стекла»: заливка + блик в верхней части + светлая кромка. */
     Drawable panel(float radius) {
+        return panel(radius, false);
+    }
+
+    private Drawable panel(float radius, boolean fullHeightGloss) {
         GradientDrawable body = new GradientDrawable();
         body.setColor(tint(40));
         body.setCornerRadius(dp(radius));
@@ -86,13 +90,17 @@ final class Glass {
         gloss.setCornerRadii(new float[]{dp(radius), dp(radius), dp(radius), dp(radius), 0, 0, 0, 0});
         LayerDrawable layers = new LayerDrawable(new Drawable[]{body, gloss});
         layers.setLayerGravity(1, Gravity.TOP | Gravity.FILL_HORIZONTAL);
-        layers.setLayerHeight(1, dp(Math.max(18f, radius * 1.2f)));
+        if (fullHeightGloss) {
+            gloss.setCornerRadius(dp(radius));
+        } else {
+            layers.setLayerHeight(1, dp(Math.max(18f, radius * 1.2f)));
+        }
         return layers;
     }
 
     /** Стеклянная «пилюля» на обоях (поиск, чипы). */
     Drawable pill() {
-        return panel(100);
+        return panel(100, true);
     }
 
     Drawable accentPill() {

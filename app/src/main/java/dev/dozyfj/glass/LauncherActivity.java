@@ -263,6 +263,8 @@ public final class LauncherActivity extends Activity {
 
         // «Одним взглядом»: заряд и ближайший будильник — стеклянная пилюля.
         glance = glass.text("", 14, glass.ink(), true);
+        glance.setSingleLine(true);
+        glance.setEllipsize(TextUtils.TruncateAt.END);
         glance.setPadding(glass.dp(16), glass.dp(9), glass.dp(16), glass.dp(9));
         glance.setBackground(glass.pill());
         LinearLayout.LayoutParams glanceParams = new LinearLayout.LayoutParams(-2, -2);
@@ -630,7 +632,7 @@ public final class LauncherActivity extends Activity {
     }
 
     private View appTile(Apps.App app, boolean onWallpaper) {
-        LinearLayout tile = new LinearLayout(this);
+        LinearLayout tile = onWallpaper ? new DesktopTile() : new LinearLayout(this);
         tile.setOrientation(LinearLayout.VERTICAL);
         tile.setGravity(Gravity.CENTER);
         tile.setBackground(glass.ripple(null));
@@ -649,30 +651,73 @@ public final class LauncherActivity extends Activity {
         return tile;
     }
 
+    private final class DesktopTile extends LinearLayout {
+        DesktopTile() {
+            super(LauncherActivity.this);
+        }
+
+        @Override
+        protected void onMeasure(int widthSpec, int heightSpec) {
+            int width = MeasureSpec.getSize(widthSpec);
+            int height = MeasureSpec.getSize(heightSpec);
+            int gap = glass.dp(8);
+            int labelHeight = 0;
+            if (getChildCount() > 1) {
+                View label = getChildAt(1);
+                label.measure(widthSpec, MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED));
+                labelHeight = label.getMeasuredHeight();
+                boolean labelFits = height - gap - labelHeight >= glass.dp(24);
+                label.getLayoutParams().height = labelFits ? labelHeight : 0;
+                if (!labelFits) {
+                    labelHeight = 0;
+                }
+            }
+            int size = Math.max(0, Math.min(iconSize(), Math.min(width - gap, height - gap - labelHeight)));
+            ViewGroup.LayoutParams iconParams = getChildAt(0).getLayoutParams();
+            iconParams.width = size;
+            iconParams.height = size;
+            super.onMeasure(widthSpec, heightSpec);
+        }
+    }
+
     // ---- Папки (как в MIUI: перетащите значок на значок) ----
 
     private View folderTile(Desktop.Item item) {
-        LinearLayout tile = new LinearLayout(this);
+        LinearLayout tile = new DesktopTile();
         tile.setOrientation(LinearLayout.VERTICAL);
         tile.setGravity(Gravity.CENTER);
-        GridLayout preview = new GridLayout(this);
-        preview.setColumnCount(2);
         int size = iconSize();
-        int pad = Math.round(size * 0.12f);
-        int mini = (size - pad * 3) / 2;
-        preview.setPadding(pad, pad, pad, pad);
+        GridLayout preview = new GridLayout(this) {
+            @Override
+            protected void onMeasure(int widthSpec, int heightSpec) {
+                int edge = MeasureSpec.getSize(widthSpec);
+                int pad = Math.round(edge * 0.12f);
+                int mini = (edge - pad * 3) / 2;
+                setPadding(pad, pad, pad, pad);
+                for (int i = 0; i < getChildCount(); i++) {
+                    View icon = getChildAt(i);
+                    GridLayout.LayoutParams params = (GridLayout.LayoutParams) icon.getLayoutParams();
+                    int left = i % 2 == 1 ? pad / 2 : 0;
+                    int top = i >= 2 ? pad / 2 : 0;
+                    if (params.width != mini || params.leftMargin != left || params.topMargin != top) {
+                        params.width = mini;
+                        params.height = mini;
+                        params.setMargins(left, top, 0, 0);
+                        icon.setLayoutParams(params);
+                    }
+                }
+                super.onMeasure(widthSpec, heightSpec);
+            }
+        };
+        preview.setColumnCount(2);
         preview.setBackground(glass.panel(size * 0.28f / glass.density));
         for (int i = 0; i < Math.min(4, item.apps.size()); i++) {
             Apps.App app = apps.find(item.apps.get(i));
             ImageView icon = new ImageView(this);
             if (app != null) {
-                bindIcon(icon, app, mini);
+                bindIcon(icon, app, Math.round(size * 0.32f));
             }
-            GridLayout.LayoutParams params = new GridLayout.LayoutParams();
-            params.width = mini;
-            params.height = mini;
-            params.setMargins(i % 2 == 1 ? pad / 2 : 0, i >= 2 ? pad / 2 : 0, 0, 0);
-            preview.addView(icon, params);
+            preview.addView(icon, new GridLayout.LayoutParams());
         }
         tile.addView(preview, new LinearLayout.LayoutParams(size, size));
         if (labels()) {
@@ -1361,7 +1406,7 @@ public final class LauncherActivity extends Activity {
             int level = battery.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
             int scale = battery.getIntExtra(BatteryManager.EXTRA_SCALE, 100);
             boolean charging = battery.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0;
-            if (level >= 0) {
+            if (level >= 0 && scale > 0) {
                 text.append(charging ? "⚡ " : "🔋 ").append(level * 100 / scale).append('%');
             }
         }
