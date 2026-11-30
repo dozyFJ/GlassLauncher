@@ -8,8 +8,8 @@ android {
         // Android 12+: Material You (системные цвета) и размытие за окном для «жидкого стекла».
         minSdk = 31
         targetSdk = 35
-        versionCode = 3
-        versionName = "1.1.1"
+        versionCode = 4
+        versionName = "1.2.0"
     }
     signingConfigs {
         create("glass") {
