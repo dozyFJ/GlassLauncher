@@ -4,6 +4,13 @@ import android.animation.ValueAnimator;
 import android.app.Activity;
 import android.app.AlarmManager;
 import android.app.role.RoleManager;
+import android.appwidget.AppWidgetHost;
+import android.appwidget.AppWidgetManager;
+import android.appwidget.AppWidgetProviderInfo;
+import android.content.ClipData;
+import android.view.DragEvent;
+import android.view.ViewConfiguration;
+import android.widget.GridLayout;
 import android.content.ActivityNotFoundException;
 import android.content.Intent;
 import android.content.IntentFilter;
@@ -41,7 +48,6 @@ import android.widget.AbsListView;
 import android.widget.BaseAdapter;
 import android.widget.EditText;
 import android.widget.FrameLayout;
-import android.widget.GridLayout;
 import android.widget.GridView;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
@@ -79,8 +85,18 @@ public final class LauncherActivity extends Activity {
 
     private FrameLayout root;
     private LinearLayout home;
-    private GridLayout homeGrid;
-    private TextView homeHint;
+    private Desktop desktop;
+    private Pager pager;
+    private LinearLayout dots;
+    private LinearLayout dragBar;
+    private FrameLayout folderOverlay;
+    private AppWidgetHost widgetHost;
+    private AppWidgetManager widgetManager;
+    private int pendingWidgetId = -1;
+    private boolean dragging;
+    private Runnable edgeScroll;
+    private static final int REQ_BIND_WIDGET = 11;
+    private static final int REQ_CONFIGURE_WIDGET = 12;
     private LinearLayout dock;
     private TextView glance;
     private FrameLayout drawer;
@@ -127,6 +143,14 @@ public final class LauncherActivity extends Activity {
         prefs = getSharedPreferences("glass", MODE_PRIVATE);
         glass = new Glass(this, prefs.getInt("glass", 40));
         apps = new Apps(this, prefs);
+        desktop = new Desktop(prefs);
+        widgetManager = AppWidgetManager.getInstance(this);
+        widgetHost = new AppWidgetHost(this, 1024) {
+            @Override
+            protected android.appwidget.AppWidgetHostView onCreateView(android.content.Context context, int appWidgetId, AppWidgetProviderInfo appWidget) {
+                return new WidgetView(context);
+            }
+        };
         getWindow().setDecorFitsSystemWindows(false);
         getWindow().getDecorView().setSystemUiVisibility(0);
         build();
@@ -143,6 +167,26 @@ public final class LauncherActivity extends Activity {
     }
 
     @Override
+    protected void onStart() {
+        super.onStart();
+        try {
+            widgetHost.startListening();
+        } catch (RuntimeException ignored) {
+            // Некоторые прошивки бросают исключение до первой привязки виджета.
+        }
+    }
+
+    @Override
+    protected void onStop() {
+        super.onStop();
+        try {
+            widgetHost.stopListening();
+        } catch (RuntimeException ignored) {
+            // См. onStart.
+        }
+    }
+
+    @Override
     protected void onResume() {
         super.onResume();
         updateGlance();
@@ -154,8 +198,11 @@ public final class LauncherActivity extends Activity {
         // Кнопка «Домой» на главном экране — закрываем всё лишнее.
         dismissPopup();
         closeSheet();
+        closeFolder();
         if (drawerOpen) {
             closeDrawer();
+        } else if (pager != null && pager.page() != 0) {
+            pager.setPage(0, true);
         }
     }
 
@@ -165,6 +212,8 @@ public final class LauncherActivity extends Activity {
             dismissPopup();
         } else if (sheet != null) {
             closeSheet();
+        } else if (folderOverlay != null) {
+            closeFolder();
         } else if (drawerOpen) {
             closeDrawer();
         }
@@ -220,20 +269,15 @@ public final class LauncherActivity extends Activity {
         glanceParams.topMargin = glass.dp(14);
         home.addView(glance, glanceParams);
 
-        // Закреплённые приложения.
-        ScrollView gridScroll = new ScrollView(this);
-        gridScroll.setVerticalScrollBarEnabled(false);
-        gridScroll.setOverScrollMode(View.OVER_SCROLL_NEVER);
-        FrameLayout gridBox = new FrameLayout(this);
-        homeGrid = new GridLayout(this);
-        homeGrid.setColumnCount(columns());
-        gridBox.addView(homeGrid, new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM));
-        homeHint = glass.onWall("Свайп вверх — все приложения.\nДолгое нажатие на значок → «На главный экран».", 14, false);
-        homeHint.setGravity(Gravity.CENTER);
-        gridBox.addView(homeHint, new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM));
-        gridScroll.addView(gridBox, new FrameLayout.LayoutParams(-1, -2));
-        gridScroll.setFillViewport(true);
-        home.addView(gridScroll, new LinearLayout.LayoutParams(-1, 0, 1f));
+        // Рабочий стол: страницы с сеткой значков, папками и виджетами (как в MIUI / One UI).
+        pager = new Pager(this);
+        pager.listener = (page, offset) -> updateDots(page);
+        home.addView(pager, margins(0, 10, 0, 0, -1, -1));
+        ((LinearLayout.LayoutParams) pager.getLayoutParams()).height = 0;
+        ((LinearLayout.LayoutParams) pager.getLayoutParams()).weight = 1f;
+        dots = new LinearLayout(this);
+        dots.setGravity(Gravity.CENTER);
+        home.addView(dots, margins(0, 4, 0, 0, -1, 14));
 
         // Поиск — стеклянная пилюля.
         LinearLayout searchPill = new LinearLayout(this);
@@ -256,6 +300,7 @@ public final class LauncherActivity extends Activity {
         home.addView(dock, new LinearLayout.LayoutParams(-1, -2));
 
         buildDrawer();
+        buildDragBar();
 
         GestureDetector gestures = new GestureDetector(this, new GestureDetector.SimpleOnGestureListener() {
             @Override
@@ -279,17 +324,19 @@ public final class LauncherActivity extends Activity {
                 return false;
             }
 
-            @Override
-            public void onLongPress(MotionEvent e) {
-                openSettings();
-            }
         });
-        View.OnTouchListener homeTouch = (v, event) -> gestures.onTouchEvent(event);
-        home.setOnTouchListener(homeTouch);
-        gridScroll.setOnTouchListener((v, event) -> {
-            gestures.onTouchEvent(event);
-            return false;
-        });
+        gestures.setIsLongpressEnabled(false);
+        homeGestures = gestures;
+    }
+
+    private GestureDetector homeGestures;
+
+    @Override
+    public boolean dispatchTouchEvent(MotionEvent event) {
+        if (!drawerOpen && sheet == null && folderOverlay == null && !dragging && !holdingTile && homeGestures != null) {
+            homeGestures.onTouchEvent(event);
+        }
+        return super.dispatchTouchEvent(event);
     }
 
     private void buildDrawer() {
@@ -396,6 +443,7 @@ public final class LauncherActivity extends Activity {
             main.post(() -> {
                 apps.set(list);
                 ensureDefaultDock();
+                syncDesktop();
                 renderHome();
                 adapter.filter(search.getText().toString());
             });
@@ -447,21 +495,74 @@ public final class LauncherActivity extends Activity {
 
     // region Главный экран
 
-    private void renderHome() {
-        homeGrid.removeAllViews();
-        homeGrid.setColumnCount(columns());
-        List<Apps.App> pinned = apps.resolve(HOME);
-        int cell = (getResources().getDisplayMetrics().widthPixels - glass.dp(36)) / columns();
-        for (Apps.App app : pinned) {
-            View tile = appTile(app, true);
-            GridLayout.LayoutParams params = new GridLayout.LayoutParams();
-            params.width = cell;
-            params.height = GridLayout.LayoutParams.WRAP_CONTENT;
-            params.bottomMargin = glass.dp(14);
-            homeGrid.addView(tile, params);
-        }
-        homeHint.setVisibility(pinned.isEmpty() ? View.VISIBLE : View.GONE);
+    private int rows() {
+        return prefs.getInt("rows", 5);
+    }
 
+    private boolean allAppsOnDesktop() {
+        return prefs.getBoolean("allOnDesktop", true);
+    }
+
+    /** Новые приложения — на стол (режим MIUI), удалённые — со стола. */
+    private void syncDesktop() {
+        desktop.columns = columns();
+        desktop.rows = rows();
+        java.util.Set<String> existing = new java.util.HashSet<>();
+        for (Apps.App app : apps.all) {
+            existing.add(app.key);
+        }
+        boolean first = !desktop.initialized();
+        desktop.prune(existing);
+        List<String> dockKeys = apps.list(DOCK);
+        if (first) {
+            // Переносим закреплённые из 1.0, потом (в режиме MIUI) все остальные по алфавиту.
+            for (String key : apps.list(HOME)) {
+                if (existing.contains(key) && !desktop.containsApp(key)) {
+                    desktop.addApp(key, 0);
+                }
+            }
+        }
+        if (allAppsOnDesktop()) {
+            for (Apps.App app : apps.all) {
+                if (!dockKeys.contains(app.key) && !desktop.containsApp(app.key)) {
+                    desktop.addApp(app.key, 0);
+                }
+            }
+        }
+        desktop.save();
+    }
+
+    private void renderHome() {
+        desktop.columns = columns();
+        desktop.rows = rows();
+        int keep = pager.page();
+        pager.row.removeAllViews();
+        int pageCount = desktop.pages + (dragging ? 1 : 0);
+        for (int page = 0; page < pageCount; page++) {
+            CellLayout cells = new CellLayout(this, page, desktop.columns, desktop.rows, glass.panel(22));
+            cells.setOnLongClickListener(v -> {
+                openSettings();
+                return true;
+            });
+            cells.setOnDragListener(this::onDesktopDrag);
+            for (Desktop.Item item : desktop.items) {
+                if (item.page != page) {
+                    continue;
+                }
+                View view = itemView(item);
+                if (view != null) {
+                    view.setTag(item);
+                    cells.addView(view);
+                }
+            }
+            pager.addPage(cells);
+        }
+        pager.post(() -> pager.setPage(Math.min(keep, pager.count() - 1), false));
+        updateDots(Math.min(keep, pageCount - 1));
+        renderDock();
+    }
+
+    private void renderDock() {
         dock.removeAllViews();
         List<Apps.App> docked = apps.resolve(DOCK);
         for (Apps.App app : docked) {
@@ -469,21 +570,69 @@ public final class LauncherActivity extends Activity {
             bindIcon(icon, app, iconSize());
             icon.setContentDescription(app.label);
             icon.setBackground(glass.ripple(null));
-            icon.setOnClickListener(v -> launch(app, v));
-            icon.setOnLongClickListener(v -> {
-                showAppMenu(app, v);
-                return true;
-            });
+            DragInfo info = new DragInfo();
+            info.appKey = app.key;
+            info.fromDock = true;
+            icon.setOnTouchListener(new TileTouch(app, info));
             dock.addView(icon, new LinearLayout.LayoutParams(0, iconSize() + glass.dp(8), 1f));
         }
-        dock.setVisibility(docked.isEmpty() ? View.GONE : View.VISIBLE);
+        if (docked.isEmpty()) {
+            TextView hint = glass.text("Перетащите сюда приложение", 13, glass.muted(), false);
+            hint.setGravity(Gravity.CENTER);
+            dock.addView(hint, new LinearLayout.LayoutParams(-1, iconSize()));
+        }
+        dock.setOnDragListener(this::onDockDrag);
+    }
+
+    private void updateDots(int current) {
+        if (dots == null) {
+            return;
+        }
+        int count = pager.count();
+        if (dots.getChildCount() != count) {
+            dots.removeAllViews();
+            for (int i = 0; i < count; i++) {
+                View dot = new View(this);
+                LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(glass.dp(7), glass.dp(7));
+                params.setMargins(glass.dp(4), 0, glass.dp(4), 0);
+                dots.addView(dot, params);
+            }
+        }
+        for (int i = 0; i < count; i++) {
+            android.graphics.drawable.GradientDrawable shape = new android.graphics.drawable.GradientDrawable();
+            shape.setShape(android.graphics.drawable.GradientDrawable.OVAL);
+            shape.setColor(i == current ? Color.WHITE : 0x66FFFFFF);
+            dots.getChildAt(i).setBackground(shape);
+        }
+        dots.setVisibility(count > 1 ? View.VISIBLE : View.INVISIBLE);
+    }
+
+    private View itemView(Desktop.Item item) {
+        if (item.type == Desktop.APP) {
+            Apps.App app = apps.find(item.key);
+            if (app == null) {
+                return null;
+            }
+            DragInfo info = new DragInfo();
+            info.appKey = app.key;
+            info.item = item;
+            View tile = appTile(app, true);
+            tile.setOnTouchListener(new TileTouch(app, info));
+            return tile;
+        }
+        if (item.type == Desktop.FOLDER) {
+            return folderTile(item);
+        }
+        if (item.type == Desktop.WIDGET) {
+            return widgetTile(item);
+        }
+        return null;
     }
 
     private View appTile(Apps.App app, boolean onWallpaper) {
         LinearLayout tile = new LinearLayout(this);
         tile.setOrientation(LinearLayout.VERTICAL);
-        tile.setGravity(Gravity.CENTER_HORIZONTAL);
-        tile.setPadding(0, glass.dp(6), 0, glass.dp(6));
+        tile.setGravity(Gravity.CENTER);
         tile.setBackground(glass.ripple(null));
         ImageView icon = new ImageView(this);
         bindIcon(icon, app, iconSize());
@@ -497,12 +646,693 @@ public final class LauncherActivity extends Activity {
             tile.addView(label, new LinearLayout.LayoutParams(-1, -2));
         }
         tile.setContentDescription(app.label);
-        tile.setOnClickListener(v -> launch(app, v));
-        tile.setOnLongClickListener(v -> {
-            showAppMenu(app, v);
-            return true;
-        });
         return tile;
+    }
+
+    // ---- Папки (как в MIUI: перетащите значок на значок) ----
+
+    private View folderTile(Desktop.Item item) {
+        LinearLayout tile = new LinearLayout(this);
+        tile.setOrientation(LinearLayout.VERTICAL);
+        tile.setGravity(Gravity.CENTER);
+        GridLayout preview = new GridLayout(this);
+        preview.setColumnCount(2);
+        int size = iconSize();
+        int pad = Math.round(size * 0.12f);
+        int mini = (size - pad * 3) / 2;
+        preview.setPadding(pad, pad, pad, pad);
+        preview.setBackground(glass.panel(size * 0.28f / glass.density));
+        for (int i = 0; i < Math.min(4, item.apps.size()); i++) {
+            Apps.App app = apps.find(item.apps.get(i));
+            ImageView icon = new ImageView(this);
+            if (app != null) {
+                bindIcon(icon, app, mini);
+            }
+            GridLayout.LayoutParams params = new GridLayout.LayoutParams();
+            params.width = mini;
+            params.height = mini;
+            params.setMargins(i % 2 == 1 ? pad / 2 : 0, i >= 2 ? pad / 2 : 0, 0, 0);
+            preview.addView(icon, params);
+        }
+        tile.addView(preview, new LinearLayout.LayoutParams(size, size));
+        if (labels()) {
+            TextView label = glass.onWall(item.title == null ? "Папка" : item.title, 12, false);
+            label.setSingleLine(true);
+            label.setEllipsize(TextUtils.TruncateAt.END);
+            label.setGravity(Gravity.CENTER);
+            label.setPadding(glass.dp(4), glass.dp(6), glass.dp(4), 0);
+            tile.addView(label, new LinearLayout.LayoutParams(-1, -2));
+        }
+        DragInfo info = new DragInfo();
+        info.item = item;
+        tile.setOnTouchListener(new TileTouch(null, info));
+        tile.setContentDescription("Папка " + item.title);
+        return tile;
+    }
+
+    private void openFolder(Desktop.Item folder) {
+        closeFolder();
+        folderOverlay = new FrameLayout(this);
+        folderOverlay.setBackgroundColor(0x66000000);
+        folderOverlay.setOnClickListener(v -> closeFolder());
+        LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        panel.setClickable(true);
+        panel.setPadding(glass.dp(18), glass.dp(16), glass.dp(18), glass.dp(18));
+        panel.setBackground(glass.panel(30));
+        EditText title = new EditText(this);
+        title.setText(folder.title == null ? "Папка" : folder.title);
+        title.setTextColor(glass.ink());
+        title.setTextSize(20);
+        title.setSingleLine(true);
+        title.setGravity(Gravity.CENTER);
+        title.setBackground(null);
+        title.setOnFocusChangeListener((v, focus) -> {
+            if (!focus) {
+                folder.title = title.getText().toString().trim().isEmpty() ? "Папка" : title.getText().toString().trim();
+                desktop.save();
+            }
+        });
+        panel.addView(title, new LinearLayout.LayoutParams(-1, -2));
+        GridLayout grid = new GridLayout(this);
+        grid.setColumnCount(Math.min(4, Math.max(3, columns() - 1)));
+        int cell = glass.dp(76);
+        for (String key : folder.apps) {
+            Apps.App app = apps.find(key);
+            if (app == null) {
+                continue;
+            }
+            View tile = appTile(app, false);
+            DragInfo info = new DragInfo();
+            info.appKey = key;
+            info.folder = folder;
+            tile.setOnTouchListener(new TileTouch(app, info));
+            GridLayout.LayoutParams params = new GridLayout.LayoutParams();
+            params.width = cell;
+            params.height = cell + glass.dp(10);
+            grid.addView(tile, params);
+        }
+        panel.addView(grid, new LinearLayout.LayoutParams(-2, -2));
+        FrameLayout.LayoutParams panelParams = new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER);
+        folderOverlay.addView(panel, panelParams);
+        root.addView(folderOverlay, new FrameLayout.LayoutParams(-1, -1));
+        panel.setScaleX(0.85f);
+        panel.setScaleY(0.85f);
+        panel.setAlpha(0f);
+        panel.animate().scaleX(1f).scaleY(1f).alpha(1f).setDuration(220).setInterpolator(emphasized).start();
+        animateBlur(true);
+        folderOverlay.setTag(folder);
+        folderOverlay.setTag(R.id.folder_title, title);
+    }
+
+    private void closeFolder() {
+        if (folderOverlay == null) {
+            return;
+        }
+        Object folderTag = folderOverlay.getTag();
+        Object titleTag = folderOverlay.getTag(R.id.folder_title);
+        if (folderTag instanceof Desktop.Item && titleTag instanceof EditText) {
+            String text = ((EditText) titleTag).getText().toString().trim();
+            ((Desktop.Item) folderTag).title = text.isEmpty() ? "Папка" : text;
+            desktop.save();
+        }
+        hideKeyboard();
+        FrameLayout closing = folderOverlay;
+        folderOverlay = null;
+        closing.animate().alpha(0f).setDuration(160).withEndAction(() -> root.removeView(closing)).start();
+        if (!drawerOpen) {
+            animateBlur(false);
+        }
+        renderHome();
+    }
+
+    // ---- Виджеты ----
+
+    private View widgetTile(Desktop.Item item) {
+        AppWidgetProviderInfo info = widgetManager.getAppWidgetInfo(item.widgetId);
+        if (info == null) {
+            return null;
+        }
+        WidgetView view = (WidgetView) widgetHost.createView(getApplicationContext(), item.widgetId, info);
+        view.setAppWidget(item.widgetId, info);
+        view.listener = widget -> showWidgetMenu(item, widget);
+        int pad = glass.dp(4);
+        view.setPadding(pad, pad, pad, pad);
+        return view;
+    }
+
+    private void showWidgetMenu(Desktop.Item item, View anchor) {
+        dismissPopup();
+        LinearLayout menu = new LinearLayout(this);
+        menu.setOrientation(LinearLayout.VERTICAL);
+        menu.setPadding(glass.dp(8), glass.dp(8), glass.dp(8), glass.dp(8));
+        menu.setBackground(glass.panel(24));
+        menuItem(menu, "✕", "Убрать виджет", () -> {
+            desktop.items.remove(item);
+            widgetHost.deleteAppWidgetId(item.widgetId);
+            desktop.compactPages();
+            desktop.save();
+            renderHome();
+        });
+        menuItem(menu, "⇢", "На следующую страницу", () -> {
+            int[] spot = desktop.findSpace(item.page + 1, item.spanX, item.spanY);
+            item.page = spot[0];
+            item.x = spot[1];
+            item.y = spot[2];
+            desktop.compactPages();
+            desktop.save();
+            renderHome();
+        });
+        showMenuAt(menu, anchor);
+    }
+
+    private void openWidgetPicker() {
+        closeSheet();
+        List<AppWidgetProviderInfo> providers = widgetManager.getInstalledProviders();
+        providers.sort((a, b) -> String.valueOf(a.loadLabel(getPackageManager())).compareToIgnoreCase(String.valueOf(b.loadLabel(getPackageManager()))));
+        sheet = new FrameLayout(this);
+        sheet.setBackgroundColor(0x55000000);
+        sheet.setOnClickListener(v -> closeSheet());
+        LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        panel.setClickable(true);
+        panel.setPadding(glass.dp(16), glass.dp(18), glass.dp(16), insetBottom + glass.dp(12));
+        panel.setBackground(glass.panel(30));
+        panel.addView(glass.text("Виджеты", 22, glass.ink(), true));
+        ScrollView scroll = new ScrollView(this);
+        LinearLayout list = new LinearLayout(this);
+        list.setOrientation(LinearLayout.VERTICAL);
+        scroll.addView(list);
+        for (AppWidgetProviderInfo provider : providers) {
+            LinearLayout row = new LinearLayout(this);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(glass.dp(10), glass.dp(8), glass.dp(10), glass.dp(8));
+            row.setBackground(glass.ripple(null));
+            ImageView icon = new ImageView(this);
+            try {
+                icon.setImageDrawable(provider.loadIcon(this, getResources().getDisplayMetrics().densityDpi));
+            } catch (RuntimeException ignored) {
+                // Без иконки.
+            }
+            row.addView(icon, new LinearLayout.LayoutParams(glass.dp(36), glass.dp(36)));
+            LinearLayout texts = new LinearLayout(this);
+            texts.setOrientation(LinearLayout.VERTICAL);
+            texts.setPadding(glass.dp(12), 0, 0, 0);
+            texts.addView(glass.text(String.valueOf(provider.loadLabel(getPackageManager())), 15, glass.ink(), true));
+            String appLabel = provider.provider.getPackageName();
+            try {
+                appLabel = String.valueOf(getPackageManager().getApplicationLabel(getPackageManager().getApplicationInfo(appLabel, 0)));
+            } catch (Exception ignored) {
+                // Покажем имя пакета.
+            }
+            int[] span = widgetSpan(provider);
+            texts.addView(glass.text(appLabel + " · " + span[0] + "×" + span[1], 12, glass.muted(), false));
+            row.addView(texts, new LinearLayout.LayoutParams(0, -2, 1f));
+            row.setOnClickListener(v -> addWidget(provider));
+            list.addView(row);
+        }
+        panel.addView(scroll, new LinearLayout.LayoutParams(-1, Math.round(getResources().getDisplayMetrics().heightPixels * 0.6f)));
+        FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM);
+        params.setMargins(glass.dp(8), 0, glass.dp(8), glass.dp(8));
+        sheet.addView(panel, params);
+        root.addView(sheet, new FrameLayout.LayoutParams(-1, -1));
+    }
+
+    private int[] widgetSpan(AppWidgetProviderInfo info) {
+        View page = pager.count() > 0 ? pager.row.getChildAt(0) : null;
+        float cellW = page != null && page.getWidth() > 0 ? page.getWidth() / (float) columns() : getResources().getDisplayMetrics().widthPixels / (float) columns();
+        float cellH = page != null && page.getHeight() > 0 ? page.getHeight() / (float) rows() : cellW * 1.2f;
+        int spanX = Math.max(1, Math.min(columns(), (int) Math.ceil(info.minWidth / cellW)));
+        int spanY = Math.max(1, Math.min(rows(), (int) Math.ceil(info.minHeight / cellH)));
+        if (info.targetCellWidth > 0) {
+            spanX = Math.min(columns(), info.targetCellWidth);
+        }
+        if (info.targetCellHeight > 0) {
+            spanY = Math.min(rows(), info.targetCellHeight);
+        }
+        return new int[]{spanX, spanY};
+    }
+
+    private void addWidget(AppWidgetProviderInfo provider) {
+        closeSheet();
+        int id = widgetHost.allocateAppWidgetId();
+        pendingWidgetId = id;
+        if (widgetManager.bindAppWidgetIdIfAllowed(id, provider.getProfile(), provider.provider, null)) {
+            configureOrPlace(id);
+        } else {
+            Intent bind = new Intent(AppWidgetManager.ACTION_APPWIDGET_BIND)
+                    .putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, id)
+                    .putExtra(AppWidgetManager.EXTRA_APPWIDGET_PROVIDER, provider.provider)
+                    .putExtra(AppWidgetManager.EXTRA_APPWIDGET_PROVIDER_PROFILE, provider.getProfile());
+            startActivityForResult(bind, REQ_BIND_WIDGET);
+        }
+    }
+
+    private void configureOrPlace(int id) {
+        AppWidgetProviderInfo info = widgetManager.getAppWidgetInfo(id);
+        if (info == null) {
+            widgetHost.deleteAppWidgetId(id);
+            return;
+        }
+        if (info.configure != null) {
+            try {
+                widgetHost.startAppWidgetConfigureActivityForResult(this, id, 0, REQ_CONFIGURE_WIDGET, null);
+                return;
+            } catch (RuntimeException e) {
+                // Если настройка не открылась — ставим как есть.
+            }
+        }
+        placeWidget(id);
+    }
+
+    private void placeWidget(int id) {
+        AppWidgetProviderInfo info = widgetManager.getAppWidgetInfo(id);
+        if (info == null) {
+            return;
+        }
+        int[] span = widgetSpan(info);
+        Desktop.Item item = new Desktop.Item();
+        item.type = Desktop.WIDGET;
+        item.widgetId = id;
+        item.spanX = span[0];
+        item.spanY = span[1];
+        int[] spot = desktop.findSpace(pager.page(), span[0], span[1]);
+        item.page = spot[0];
+        item.x = spot[1];
+        item.y = spot[2];
+        desktop.items.add(item);
+        desktop.save();
+        renderHome();
+        pager.post(() -> pager.setPage(item.page, true));
+        pendingWidgetId = -1;
+    }
+
+    @Override
+    protected void onActivityResult(int request, int result, Intent data) {
+        super.onActivityResult(request, result, data);
+        if (request != REQ_BIND_WIDGET && request != REQ_CONFIGURE_WIDGET) {
+            return;
+        }
+        int id = data != null ? data.getIntExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, pendingWidgetId) : pendingWidgetId;
+        if (result != RESULT_OK) {
+            if (id != -1) {
+                widgetHost.deleteAppWidgetId(id);
+            }
+            pendingWidgetId = -1;
+            return;
+        }
+        if (request == REQ_BIND_WIDGET) {
+            configureOrPlace(id);
+        } else {
+            placeWidget(id);
+        }
+    }
+
+    // ---- Перетаскивание (drag & drop) ----
+
+    private static final class DragInfo {
+        String appKey;
+        Desktop.Item item;
+        Desktop.Item folder;
+        boolean fromDock;
+    }
+
+    /** Касание значка: тап — запуск, удержание — меню, удержание + движение — перетаскивание. */
+    private final class TileTouch implements View.OnTouchListener {
+        private final Apps.App app;
+        private final DragInfo info;
+        private float downX;
+        private float downY;
+        private boolean longPressed;
+        private View view;
+        private final Runnable longPress = () -> {
+            longPressed = true;
+            holdingTile = true;
+            if (view != null) {
+                // Дальше палец двигает значок, а не листает страницы.
+                view.getParent().requestDisallowInterceptTouchEvent(true);
+                view.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS);
+                if (TileTouch.this.app != null) {
+                    showAppMenu(TileTouch.this.app, view);
+                } else if (TileTouch.this.info.item != null && TileTouch.this.info.item.type == Desktop.FOLDER) {
+                    showFolderMenu(TileTouch.this.info.item, view);
+                }
+            }
+        };
+
+        TileTouch(Apps.App app, DragInfo info) {
+            this.app = app;
+            this.info = info;
+        }
+
+        @Override
+        public boolean onTouch(View v, MotionEvent event) {
+            switch (event.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    view = v;
+                    longPressed = false;
+                    downX = event.getRawX();
+                    downY = event.getRawY();
+                    v.setPressed(true);
+                    v.postDelayed(longPress, ViewConfiguration.getLongPressTimeout());
+                    return true;
+                case MotionEvent.ACTION_MOVE:
+                    float distance = (float) Math.hypot(event.getRawX() - downX, event.getRawY() - downY);
+                    if (!longPressed && distance > ViewConfiguration.get(LauncherActivity.this).getScaledTouchSlop()) {
+                        // Обычная прокрутка/свайп — отдаём жест дальше.
+                        v.removeCallbacks(longPress);
+                        v.setPressed(false);
+                        return false;
+                    }
+                    if (longPressed && distance > glass.dp(12)) {
+                        dismissPopup();
+                        v.setPressed(false);
+                        startDrag(v, info);
+                        longPressed = false;
+                        holdingTile = false;
+                    }
+                    return true;
+                case MotionEvent.ACTION_UP:
+                    holdingTile = false;
+                    v.removeCallbacks(longPress);
+                    v.setPressed(false);
+                    if (!longPressed) {
+                        if (app != null) {
+                            launch(app, v);
+                        } else if (info.item != null && info.item.type == Desktop.FOLDER) {
+                            openFolder(info.item);
+                        }
+                    }
+                    return true;
+                case MotionEvent.ACTION_CANCEL:
+                    holdingTile = false;
+                    v.removeCallbacks(longPress);
+                    v.setPressed(false);
+                    return true;
+                default:
+                    return true;
+            }
+        }
+    }
+
+    private boolean holdingTile;
+
+    private void showFolderMenu(Desktop.Item folder, View anchor) {
+        dismissPopup();
+        LinearLayout menu = new LinearLayout(this);
+        menu.setOrientation(LinearLayout.VERTICAL);
+        menu.setPadding(glass.dp(8), glass.dp(8), glass.dp(8), glass.dp(8));
+        menu.setBackground(glass.panel(24));
+        menuItem(menu, "▢", "Открыть", () -> openFolder(folder));
+        menuItem(menu, "⇱", "Разгруппировать", () -> {
+            desktop.items.remove(folder);
+            for (String key : folder.apps) {
+                desktop.addApp(key, folder.page);
+            }
+            desktop.save();
+            renderHome();
+        });
+        showMenuAt(menu, anchor);
+    }
+
+    private void startDrag(View source, DragInfo info) {
+        if (folderOverlay != null) {
+            FrameLayout closing = folderOverlay;
+            folderOverlay = null;
+            root.removeView(closing);
+            animateBlur(false);
+        }
+        if (drawerOpen) {
+            closeDrawer();
+        }
+        dragging = true;
+        View.DragShadowBuilder shadow = new View.DragShadowBuilder(source);
+        source.startDragAndDrop(ClipData.newPlainText("glass", "app"), shadow, info, View.DRAG_FLAG_OPAQUE);
+        source.setAlpha(0.35f);
+        root.post(() -> {
+            renderHome(); // добавляет пустую страницу в конце для переноса
+            showDragBar(true);
+        });
+    }
+
+    private void endDrag() {
+        if (!dragging) {
+            return;
+        }
+        dragging = false;
+        if (edgeScroll != null) {
+            pager.removeCallbacks(edgeScroll);
+            edgeScroll = null;
+        }
+        showDragBar(false);
+        desktop.compactPages();
+        desktop.save();
+        renderHome();
+    }
+
+    private boolean onDesktopDrag(View view, DragEvent event) {
+        CellLayout cells = (CellLayout) view;
+        Object state = event.getLocalState();
+        if (!(state instanceof DragInfo)) {
+            return false;
+        }
+        DragInfo info = (DragInfo) state;
+        int spanX = info.item != null ? info.item.spanX : 1;
+        int spanY = info.item != null ? info.item.spanY : 1;
+        switch (event.getAction()) {
+            case DragEvent.ACTION_DRAG_STARTED:
+                return true;
+            case DragEvent.ACTION_DRAG_LOCATION: {
+                int cx = Math.min(cells.cellX(event.getX()), desktop.columns - spanX);
+                int cy = Math.min(cells.cellY(event.getY()), desktop.rows - spanY);
+                cells.showHighlight(cx, cy, spanX, spanY);
+                scheduleEdgeScroll(event.getX(), cells.getWidth());
+                return true;
+            }
+            case DragEvent.ACTION_DRAG_EXITED:
+                cells.clearHighlight();
+                return true;
+            case DragEvent.ACTION_DROP: {
+                cells.clearHighlight();
+                int cx = Math.min(cells.cellX(event.getX()), desktop.columns - spanX);
+                int cy = Math.min(cells.cellY(event.getY()), desktop.rows - spanY);
+                dropOnDesktop(info, cells.page, cx, cy);
+                return true;
+            }
+            case DragEvent.ACTION_DRAG_ENDED:
+                cells.clearHighlight();
+                root.post(this::endDrag);
+                return true;
+            default:
+                return true;
+        }
+    }
+
+    private void scheduleEdgeScroll(float x, int width) {
+        int edge = glass.dp(28);
+        int direction = x < edge ? -1 : x > width - edge ? 1 : 0;
+        if (direction == 0) {
+            if (edgeScroll != null) {
+                pager.removeCallbacks(edgeScroll);
+                edgeScroll = null;
+            }
+            return;
+        }
+        if (edgeScroll != null) {
+            return;
+        }
+        edgeScroll = () -> {
+            edgeScroll = null;
+            pager.setPage(pager.page() + direction, true);
+        };
+        pager.postDelayed(edgeScroll, 550);
+    }
+
+    /** Бросили на стол: в пустую ячейку — перенос, на значок — папка, на папку — в папку. */
+    private void dropOnDesktop(DragInfo info, int page, int x, int y) {
+        if (page >= desktop.pages) {
+            desktop.pages = page + 1;
+        }
+        Desktop.Item moving = info.item;
+        Desktop.Item target = desktop.at(page, x, y);
+        if (target == moving) {
+            target = null;
+        }
+        String key = info.appKey;
+        boolean isApp = key != null;
+        if (target != null && isApp && (moving == null || moving.type == Desktop.APP)) {
+            if (target.type == Desktop.APP && !key.equals(target.key)) {
+                detachSource(info);
+                target.type = Desktop.FOLDER;
+                target.apps.clear();
+                target.apps.add(target.key);
+                target.apps.add(key);
+                target.key = null;
+                target.title = "Папка";
+                return;
+            }
+            if (target.type == Desktop.FOLDER && !target.apps.contains(key)) {
+                detachSource(info);
+                target.apps.add(key);
+                return;
+            }
+        }
+        int spanX = moving != null ? moving.spanX : 1;
+        int spanY = moving != null ? moving.spanY : 1;
+        if (!desktop.free(page, x, y, spanX, spanY, moving)) {
+            return; // занято — значок вернётся на место
+        }
+        if (moving != null && desktop.items.contains(moving)) {
+            moving.page = page;
+            moving.x = x;
+            moving.y = y;
+            return;
+        }
+        detachSource(info);
+        Desktop.Item item = new Desktop.Item();
+        item.type = Desktop.APP;
+        item.key = key;
+        item.page = page;
+        item.x = x;
+        item.y = y;
+        desktop.items.add(item);
+    }
+
+    /** Убирает перетаскиваемый значок с прежнего места (стол, док или папка). */
+    private void detachSource(DragInfo info) {
+        if (info.fromDock && info.appKey != null) {
+            List<String> dockKeys = apps.list(DOCK);
+            dockKeys.remove(info.appKey);
+            apps.save(DOCK, dockKeys);
+        }
+        if (info.folder != null) {
+            info.folder.apps.remove(info.appKey);
+            if (info.folder.apps.size() == 1) {
+                info.folder.type = Desktop.APP;
+                info.folder.key = info.folder.apps.get(0);
+                info.folder.apps.clear();
+                info.folder.title = null;
+            } else if (info.folder.apps.isEmpty()) {
+                desktop.items.remove(info.folder);
+            }
+        }
+        if (info.item != null) {
+            desktop.items.remove(info.item);
+        }
+    }
+
+    private boolean onDockDrag(View view, DragEvent event) {
+        Object state = event.getLocalState();
+        if (!(state instanceof DragInfo)) {
+            return false;
+        }
+        DragInfo info = (DragInfo) state;
+        switch (event.getAction()) {
+            case DragEvent.ACTION_DRAG_STARTED:
+                return info.appKey != null;
+            case DragEvent.ACTION_DRAG_ENTERED:
+                dock.animate().scaleX(1.03f).scaleY(1.03f).setDuration(120).start();
+                return true;
+            case DragEvent.ACTION_DRAG_EXITED:
+            case DragEvent.ACTION_DRAG_ENDED:
+                dock.animate().scaleX(1f).scaleY(1f).setDuration(120).start();
+                if (event.getAction() == DragEvent.ACTION_DRAG_ENDED) {
+                    root.post(this::endDrag);
+                }
+                return true;
+            case DragEvent.ACTION_DROP: {
+                List<String> dockKeys = apps.list(DOCK);
+                if (dockKeys.contains(info.appKey) && !info.fromDock) {
+                    return true;
+                }
+                boolean wasDock = info.fromDock;
+                detachSource(info);
+                dockKeys = apps.list(DOCK);
+                int index = Math.max(0, Math.min(dockKeys.size(), (int) (event.getX() / Math.max(1, dock.getWidth()) * (dockKeys.size() + 1))));
+                if (!wasDock && dockKeys.size() >= DOCK_LIMIT) {
+                    // Док полон: вытесненное приложение уходит на стол.
+                    String out = dockKeys.remove(dockKeys.size() - 1);
+                    desktop.addApp(out, pager.page());
+                }
+                dockKeys.add(Math.min(index, dockKeys.size()), info.appKey);
+                apps.save(DOCK, dockKeys);
+                return true;
+            }
+            default:
+                return true;
+        }
+    }
+
+    private void buildDragBar() {
+        dragBar = new LinearLayout(this);
+        dragBar.setGravity(Gravity.CENTER);
+        dragBar.setVisibility(View.GONE);
+        TextView remove = dropZone("✕  Убрать", false);
+        TextView uninstall = dropZone("🗑  Удалить", true);
+        dragBar.addView(remove, new LinearLayout.LayoutParams(0, glass.dp(52), 1f));
+        View gap = new View(this);
+        dragBar.addView(gap, new LinearLayout.LayoutParams(glass.dp(10), 1));
+        dragBar.addView(uninstall, new LinearLayout.LayoutParams(0, glass.dp(52), 1f));
+        FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(-1, -2, Gravity.TOP);
+        params.setMargins(glass.dp(16), 0, glass.dp(16), 0);
+        root.addView(dragBar, params);
+    }
+
+    private TextView dropZone(String label, boolean uninstall) {
+        TextView zone = glass.text(label, 15, glass.ink(), true);
+        zone.setGravity(Gravity.CENTER);
+        zone.setBackground(glass.pill());
+        zone.setOnDragListener((v, event) -> {
+            Object state = event.getLocalState();
+            if (!(state instanceof DragInfo)) {
+                return false;
+            }
+            DragInfo info = (DragInfo) state;
+            switch (event.getAction()) {
+                case DragEvent.ACTION_DRAG_ENTERED:
+                    v.setBackground(glass.accentPill());
+                    return true;
+                case DragEvent.ACTION_DRAG_EXITED:
+                    v.setBackground(glass.pill());
+                    return true;
+                case DragEvent.ACTION_DROP:
+                    v.setBackground(glass.pill());
+                    if (uninstall) {
+                        String key = info.appKey;
+                        if (key == null && info.item != null && info.item.type == Desktop.APP) {
+                            key = info.item.key;
+                        }
+                        Apps.App app = key == null ? null : apps.find(key);
+                        if (app != null) {
+                            startSafely(new Intent(Intent.ACTION_DELETE, Uri.parse("package:" + app.info.getComponentName().getPackageName())));
+                        }
+                    } else {
+                        if (info.item != null && info.item.type == Desktop.WIDGET) {
+                            widgetHost.deleteAppWidgetId(info.item.widgetId);
+                        }
+                        detachSource(info);
+                    }
+                    return true;
+                case DragEvent.ACTION_DRAG_ENDED:
+                    v.setBackground(glass.pill());
+                    root.post(this::endDrag);
+                    return true;
+                default:
+                    return true;
+            }
+        });
+        return zone;
+    }
+
+    private void showDragBar(boolean show) {
+        dragBar.setPadding(0, insetTop + glass.dp(6), 0, 0);
+        if (show) {
+            dragBar.setVisibility(View.VISIBLE);
+            dragBar.setAlpha(0f);
+            dragBar.animate().alpha(1f).setDuration(150).start();
+        } else {
+            dragBar.animate().alpha(0f).setDuration(150).withEndAction(() -> dragBar.setVisibility(View.GONE)).start();
+        }
     }
 
     /** Иконка грузится в фоне; если она уже в кэше — ставится сразу. */
@@ -734,9 +1564,14 @@ public final class LauncherActivity extends Activity {
                 // Ярлыки доступны, только когда Glass — лаунчер по умолчанию.
             }
         }
-        boolean onHome = apps.contains(HOME, app);
-        menuItem(menu, onHome ? "✕" : "＋", onHome ? "Убрать с главного экрана" : "На главный экран", () -> {
-            apps.toggle(HOME, app, 0);
+        boolean onHome = desktop.containsApp(app.key);
+        menuItem(menu, onHome ? "✕" : "＋", onHome ? "Убрать с рабочего стола" : "На рабочий стол", () -> {
+            if (onHome) {
+                removeFromDesktop(app.key);
+            } else {
+                desktop.addApp(app.key, pager.page());
+            }
+            desktop.save();
             renderHome();
         });
         boolean inDock = apps.contains(DOCK, app);
@@ -748,7 +1583,35 @@ public final class LauncherActivity extends Activity {
         menuItem(menu, "🗑", "Удалить", () -> startSafely(new Intent(Intent.ACTION_DELETE,
                 Uri.parse("package:" + app.info.getComponentName().getPackageName()))));
 
-        popup = new PopupWindow(menu, glass.dp(250), ViewGroup.LayoutParams.WRAP_CONTENT, true);
+        showMenuAt(menu, anchor);
+    }
+
+    private void removeFromDesktop(String key) {
+        for (Desktop.Item item : new ArrayList<>(desktop.items)) {
+            if (item.type == Desktop.APP && key.equals(item.key)) {
+                desktop.items.remove(item);
+            } else if (item.type == Desktop.FOLDER && item.apps.remove(key)) {
+                if (item.apps.size() == 1) {
+                    item.type = Desktop.APP;
+                    item.key = item.apps.get(0);
+                    item.apps.clear();
+                    item.title = null;
+                } else if (item.apps.isEmpty()) {
+                    desktop.items.remove(item);
+                }
+            }
+        }
+        // В режиме «все приложения на столе» убранное не вернётся само.
+        if (allAppsOnDesktop()) {
+            prefs.edit().putBoolean("allOnDesktop", false).apply();
+            toast("Автодобавление новых приложений выключено");
+        }
+    }
+
+    private void showMenuAt(LinearLayout menu, View anchor) {
+        // Не фокусируемое окно — чтобы после удержания можно было сразу тащить значок.
+        popup = new PopupWindow(menu, glass.dp(250), ViewGroup.LayoutParams.WRAP_CONTENT, false);
+        popup.setOutsideTouchable(true);
         popup.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
         popup.setElevation(glass.dp(10));
         popup.setAnimationStyle(android.R.style.Animation_Dialog);
@@ -761,7 +1624,6 @@ public final class LauncherActivity extends Activity {
         if (y < insetTop + glass.dp(8)) {
             y = location[1] + anchor.getHeight() + glass.dp(6);
         }
-        anchor.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS);
         popup.showAtLocation(root, Gravity.NO_GRAVITY, x, y);
     }
 
@@ -819,6 +1681,17 @@ public final class LauncherActivity extends Activity {
             prefs.edit().putInt("columns", value).apply();
             applyLayoutSettings();
         });
+        choiceRow(panel, "Ряды", new String[]{"4", "5", "6", "7"}, new int[]{4, 5, 6, 7}, rows(), value -> {
+            prefs.edit().putInt("rows", value).apply();
+            applyLayoutSettings();
+        });
+        choiceRow(panel, "Стиль стола", new String[]{"MIUI: все на столе", "Pixel: меню"}, new int[]{1, 0}, allAppsOnDesktop() ? 1 : 0, value -> {
+            prefs.edit().putBoolean("allOnDesktop", value == 1).apply();
+            if (value == 1) {
+                syncDesktop();
+            }
+            renderHome();
+        });
         choiceRow(panel, "Размер значков", new String[]{"S", "M", "L"}, new int[]{46, 54, 62}, prefs.getInt("iconSize", 54), value -> {
             prefs.edit().putInt("iconSize", value).apply();
             apps.clearIcons();
@@ -856,6 +1729,9 @@ public final class LauncherActivity extends Activity {
 
         LinearLayout actions = new LinearLayout(this);
         actions.setPadding(0, glass.dp(18), 0, 0);
+        actions.addView(actionButton("Виджеты", this::openWidgetPicker), new LinearLayout.LayoutParams(0, glass.dp(50), 1f));
+        View gap0 = new View(this);
+        actions.addView(gap0, new LinearLayout.LayoutParams(glass.dp(10), 1));
         actions.addView(actionButton("Обои", () -> startSafely(Intent.createChooser(new Intent(Intent.ACTION_SET_WALLPAPER), "Обои"))),
                 new LinearLayout.LayoutParams(0, glass.dp(50), 1f));
         View gap = new View(this);
@@ -920,6 +1796,12 @@ public final class LauncherActivity extends Activity {
 
     private void applyLayoutSettings() {
         drawerGrid.setNumColumns(columns());
+        if (desktop.columns != columns() || desktop.rows != rows()) {
+            desktop.columns = columns();
+            desktop.rows = rows();
+            desktop.reflow();
+            desktop.save();
+        }
         renderHome();
         adapter.notifyDataSetChanged();
     }
