@@ -111,7 +111,7 @@ public final class LauncherActivity extends Activity {
     private TextView nextAlarm;
     private ClipDrawable batteryFill;
     private TextView statusBattery;
-    private LinearLayout statusBar;
+    private LinearLayout navigationRow;
     private TextView editDone;
     private LinearLayout editActions;
     private boolean editingDesktop;
@@ -306,7 +306,6 @@ public final class LauncherActivity extends Activity {
         dots.setGravity(Gravity.CENTER);
         home.addView(dots, margins(0, 4, 0, 0, -1, 14));
 
-        buildStatusBar();
         editActions = new LinearLayout(this);
         editActions.setBackground(glass.panel(24));
         editActions.setPadding(glass.dp(8), glass.dp(8), glass.dp(8), glass.dp(8));
@@ -320,8 +319,6 @@ public final class LauncherActivity extends Activity {
         dock = new LinearLayout(this);
         dock.setGravity(Gravity.CENTER);
         dock.setPadding(glass.dp(10), glass.dp(4), glass.dp(10), glass.dp(4));
-        dock.setBackground(glass.panel(32));
-        home.addView(dock, new LinearLayout.LayoutParams(-1, -2));
 
         buildDrawer();
         buildNavigationDock();
@@ -505,8 +502,16 @@ public final class LauncherActivity extends Activity {
         batteryTrack.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         batteryFill = new ClipDrawable(new ColorDrawable(glass.accent()), Gravity.LEFT, ClipDrawable.HORIZONTAL);
         batteryTrack.setForeground(batteryFill);
-        clockWidget.addView(batteryTrack, margins(0, 8, 0, 0, -1, 5));
-
+        LinearLayout batteryRow = new LinearLayout(this);
+        batteryRow.setGravity(Gravity.CENTER_VERTICAL);
+        batteryRow.addView(batteryTrack, new LinearLayout.LayoutParams(0, glass.dp(4), 1f));
+        statusBattery = glass.text("—", 12, glass.ink(), true);
+        statusBattery.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+        statusBattery.setSingleLine(true);
+        batteryRow.addView(statusBattery, margins(8, 0, 0, 0));
+        batteryRow.setOnClickListener(v -> expandNotifications());
+        batteryRow.setContentDescription("Заряд батареи");
+        clockWidget.addView(batteryRow, margins(0, 8, 0, 0, -1, 24));
     }
 
     private void openCalendar() {
@@ -515,38 +520,38 @@ public final class LauncherActivity extends Activity {
 
     private void buildNavigationDock() {
         navigationDock = new LinearLayout(this);
-        navigationDock.setGravity(Gravity.CENTER_VERTICAL);
+        navigationDock.setOrientation(LinearLayout.VERTICAL);
         navigationDock.setPadding(glass.dp(6), 0, glass.dp(6), 0);
-        navigationDock.setBackground(glass.panel(24));
+        navigationDock.setBackground(glass.panel(26));
+        navigationDock.addView(dock, new LinearLayout.LayoutParams(-1, glass.dp(48)));
 
+        navigationRow = new LinearLayout(this);
+        navigationDock.addView(navigationRow, new LinearLayout.LayoutParams(-1, glass.dp(48)));
         LinearLayout left = new LinearLayout(this);
-        navigationDock.addView(left, new LinearLayout.LayoutParams(0, -1, 1f));
-        addNavigationButton(left, "Главная", false, this::showHome);
+        navigationRow.addView(left, new LinearLayout.LayoutParams(0, -1, 1f));
+        addNavigationButton(left, R.drawable.nav_home, "Главная", false, this::showHome);
 
         LinearLayout center = new LinearLayout(this);
-        navigationDock.addView(center, new LinearLayout.LayoutParams(glass.dp(94), -1));
-        addNavigationButton(center, "Все приложения", true, () -> openDrawer(false));
+        navigationRow.addView(center, new LinearLayout.LayoutParams(glass.dp(56), -1));
+        addNavigationButton(center, R.drawable.nav_apps, "Все приложения", true, () -> openDrawer(false));
 
         LinearLayout right = new LinearLayout(this);
-        navigationDock.addView(right, new LinearLayout.LayoutParams(0, -1, 1f));
-        addNavigationButton(right, "Поиск", false, () -> openDrawer(true));
-        addNavigationButton(right, "Папки", false, this::openFoldersPane);
+        navigationRow.addView(right, new LinearLayout.LayoutParams(0, -1, 1f));
+        addNavigationButton(right, R.drawable.nav_search, "Поиск", false, () -> openDrawer(true));
+        addNavigationButton(right, R.drawable.nav_folders, "Папки", false, this::openFoldersPane);
 
-        root.addView(navigationDock, new FrameLayout.LayoutParams(-1, glass.dp(54), Gravity.BOTTOM));
+        root.addView(navigationDock, new FrameLayout.LayoutParams(-1, glass.dp(96), Gravity.BOTTOM));
         layoutNavigationDock();
     }
 
-    private void addNavigationButton(LinearLayout group, String label, boolean primary, Runnable action) {
-        TextView button = glass.text(label, 11, primary ? glass.onAccentContainer() : glass.ink(), true);
-        button.setGravity(Gravity.CENTER);
-        button.setMaxLines(2);
+    private void addNavigationButton(LinearLayout group, int icon, String label, boolean primary, Runnable action) {
+        ImageView button = new ImageView(this);
+        button.setImageResource(icon);
+        button.setScaleType(ImageView.ScaleType.CENTER);
+        button.setColorFilter(primary ? glass.onAccentContainer() : glass.ink());
         button.setBackground(glass.ripple(primary ? glass.accentPill() : null));
-        if ("Поиск".equals(label)) {
-            Drawable icon = getDrawable(android.R.drawable.ic_menu_search).mutate();
-            icon.setTint(glass.ink());
-            icon.setBounds(0, 0, glass.dp(18), glass.dp(18));
-            button.setCompoundDrawables(null, icon, null, null);
-        }
+        button.setContentDescription(label);
+        button.setTooltipText(label);
         button.setOnClickListener(v -> action.run());
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(0, glass.dp(44), 1f);
         params.gravity = Gravity.CENTER_VERTICAL;
@@ -559,12 +564,14 @@ public final class LauncherActivity extends Activity {
         }
         FrameLayout.LayoutParams dockParams = (FrameLayout.LayoutParams) navigationDock.getLayoutParams();
         dockParams.setMargins(glass.dp(18), 0, glass.dp(18), insetBottom + glass.dp(8));
-        navigationDock.setLayoutParams(dockParams);
         FrameLayout.LayoutParams contentParams = (FrameLayout.LayoutParams) content.getLayoutParams();
-        contentParams.bottomMargin = editingDesktop ? 0 : dockParams.height + dockParams.bottomMargin;
+        boolean dockVisible = !editingDesktop || dragging;
+        dockParams.height = glass.dp(editingDesktop ? 48 : 96);
+        contentParams.bottomMargin = dockVisible ? dockParams.height + dockParams.bottomMargin : 0;
+        navigationDock.setLayoutParams(dockParams);
         content.setLayoutParams(contentParams);
         home.setPadding(glass.dp(18), insetTop + glass.dp(26), glass.dp(18),
-                editingDesktop ? insetBottom + glass.dp(14) : glass.dp(6));
+                dockVisible ? glass.dp(6) : insetBottom + glass.dp(14));
     }
 
     private void showHome() {
@@ -623,23 +630,6 @@ public final class LauncherActivity extends Activity {
         }
     }
 
-    private void buildStatusBar() {
-        statusBar = new LinearLayout(this);
-        statusBar.setGravity(Gravity.CENTER_VERTICAL);
-        statusBar.setPadding(glass.dp(16), 0, glass.dp(16), 0);
-        statusBar.setBackground(glass.ripple(glass.pill()));
-        statusBar.setOnClickListener(v -> expandNotifications());
-        TextClock time = new TextClock(this);
-        time.setFormat24Hour("HH:mm");
-        time.setFormat12Hour("h:mm");
-        time.setTextSize(14);
-        time.setTextColor(glass.ink());
-        statusBar.addView(time, new LinearLayout.LayoutParams(0, -2, 1f));
-        statusBattery = glass.text("Заряд —", 14, glass.ink(), true);
-        statusBar.addView(statusBattery);
-        home.addView(statusBar, margins(0, 4, 0, 6, -1, 32));
-    }
-
     private void addEditAction(String label, Runnable action) {
         TextView button = actionButton(label, action);
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(0, glass.dp(46), 1f);
@@ -651,15 +641,14 @@ public final class LauncherActivity extends Activity {
         editingDesktop = editing;
         clockWidget.setVisibility(editing ? View.GONE : View.VISIBLE);
         editDone.setVisibility(editing ? View.VISIBLE : View.GONE);
-        statusBar.setVisibility(editing ? View.GONE : View.VISIBLE);
-        navigationDock.setVisibility(editing ? View.GONE : View.VISIBLE);
-        layoutNavigationDock();
+        navigationRow.setVisibility(editing ? View.GONE : View.VISIBLE);
         updateEditingActions();
     }
 
     private void updateEditingActions() {
         editActions.setVisibility(editingDesktop && !dragging ? View.VISIBLE : View.GONE);
-        dock.setVisibility(editingDesktop && !dragging ? View.GONE : View.VISIBLE);
+        navigationDock.setVisibility(editingDesktop && !dragging ? View.GONE : View.VISIBLE);
+        layoutNavigationDock();
     }
 
     // region Данные
@@ -1636,13 +1625,15 @@ public final class LauncherActivity extends Activity {
         int scale = battery.getIntExtra(BatteryManager.EXTRA_SCALE, 100);
         if (level < 0 || scale <= 0) {
             batteryFill.setLevel(0);
-            statusBattery.setText("Заряд —");
+            statusBattery.setText("—");
             return;
         }
         int percent = Math.min(100, Math.round(level * 100f / scale));
         boolean charging = battery.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0;
         batteryFill.setLevel(percent * 100);
-        statusBattery.setText((charging ? "Заряжается · " : "Заряд · ") + percent + "%");
+        statusBattery.setText((charging ? "⚡ " : "") + percent + "%");
+        ((View) statusBattery.getParent()).setContentDescription(
+                (charging ? "Заряжается, " : "Заряд батареи, ") + percent + "%");
     }
 
     private void updateNextAlarm() {
@@ -2105,11 +2096,9 @@ public final class LauncherActivity extends Activity {
     }
 
     private void restyle() {
-        dock.setBackground(glass.panel(32));
         drawer.setBackground(glass.panel(34));
         clockWidget.setBackground(glass.panel(26));
-        statusBar.setBackground(glass.ripple(glass.pill()));
-        navigationDock.setBackground(glass.panel(24));
+        navigationDock.setBackground(glass.panel(26));
         editActions.setBackground(glass.panel(24));
         search.setBackground(glass.pill());
     }
