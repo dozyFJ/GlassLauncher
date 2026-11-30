@@ -61,7 +61,7 @@ $ANDROID_HOME/build-tools/35.0.0/apksigner verify app/build/outputs/apk/release/
 - `SDK location not found` → не задан `ANDROID_HOME` / нет `local.properties`.
 - `Could not resolve com.android.tools.build:gradle` → нет интернета при первой сборке; собрать один раз онлайн (setup script).
 - Ошибка лямбды «variable might not have been initialized» в полях-Runnable → обращаться к полям через `ИмяКласса.this.поле`.
-- R8 включён (`minifyEnabled`): классы, создаваемые системой по имени, должны быть в манифесте; рефлексию не использовать.
+- R8 включён (`isMinifyEnabled = true`): классы, создаваемые системой по имени, должны быть в манифесте; рефлексию не использовать.
 
 ## Правила
 - minSdk 31 (Android 12), targetSdk 35. Java, без Kotlin и без новых зависимостей.
