@@ -76,24 +76,26 @@ final class Desktop {
     }
 
     private final SharedPreferences prefs;
+    private final String storageKey;
     final List<Item> items = new ArrayList<>();
     int pages = 1;
     int columns;
     int rows;
 
-    Desktop(SharedPreferences prefs) {
+    Desktop(SharedPreferences prefs, String storageKey) {
         this.prefs = prefs;
+        this.storageKey = storageKey;
         load();
     }
 
     boolean initialized() {
-        return prefs.contains("desktop");
+        return prefs.contains(storageKey);
     }
 
     private void load() {
         items.clear();
         try {
-            JSONObject json = new JSONObject(prefs.getString("desktop", "{}"));
+            JSONObject json = new JSONObject(prefs.getString(storageKey, "{}"));
             pages = Math.max(1, json.optInt("pages", 1));
             JSONArray array = json.optJSONArray("items");
             for (int i = 0; array != null && i < array.length(); i++) {
@@ -110,7 +112,7 @@ final class Desktop {
             for (Item item : items) {
                 array.put(item.toJson());
             }
-            prefs.edit().putString("desktop", new JSONObject().put("pages", pages).put("items", array).toString()).apply();
+            prefs.edit().putString(storageKey, new JSONObject().put("pages", pages).put("items", array).toString()).apply();
         } catch (JSONException ignored) {
             // Сохранение не критично.
         }

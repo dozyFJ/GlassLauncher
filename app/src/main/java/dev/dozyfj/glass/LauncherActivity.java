@@ -92,6 +92,13 @@ public final class LauncherActivity extends Activity {
     private FrameLayout root;
     private LinearLayout home;
     private Desktop desktop;
+    private Desktop classicDesktop;
+    private Desktop appStack;
+    private LinearLayout stackPanel;
+    private TextView chooseStackApps;
+    private TextView previousPage;
+    private TextView nextPage;
+    private FrameLayout pageControls;
     private Pager pager;
     private LinearLayout dots;
     private LinearLayout dragBar;
@@ -111,7 +118,6 @@ public final class LauncherActivity extends Activity {
     private TextView nextAlarm;
     private ClipDrawable batteryFill;
     private TextView statusBattery;
-    private LinearLayout navigationRow;
     private TextView editDone;
     private LinearLayout editActions;
     private boolean editingDesktop;
@@ -170,7 +176,9 @@ public final class LauncherActivity extends Activity {
         prefs = getSharedPreferences("glass", MODE_PRIVATE);
         glass = new Glass(this, prefs.getInt("glass", 40));
         apps = new Apps(this, prefs);
-        desktop = new Desktop(prefs);
+        classicDesktop = new Desktop(prefs, "desktop");
+        appStack = new Desktop(prefs, "appStack");
+        desktop = prefs.getBoolean("useAppStack", true) ? appStack : classicDesktop;
         widgetManager = AppWidgetManager.getInstance(this);
         widgetHost = new AppWidgetHost(this, 1024) {
             @Override
@@ -276,10 +284,10 @@ public final class LauncherActivity extends Activity {
             insetBottom = bars.bottom;
             layoutNavigationDock();
             if (foldersPane != null) {
-                foldersPane.setPadding(glass.dp(18), insetTop + glass.dp(18), glass.dp(18), glass.dp(16));
+                foldersPane.setPadding(glass.dp(18), glass.dp(18), glass.dp(18), glass.dp(16));
             }
             if (drawer != null) {
-                drawer.setPadding(0, insetTop + glass.dp(8), 0, 0);
+                drawer.setPadding(0, glass.dp(8), 0, 0);
                 drawerGrid.setPadding(glass.dp(10), glass.dp(4), glass.dp(10), glass.dp(16));
             }
             return insets;
@@ -289,6 +297,7 @@ public final class LauncherActivity extends Activity {
         home.setOrientation(LinearLayout.VERTICAL);
         content.addView(home, new FrameLayout.LayoutParams(-1, -1));
 
+        buildNavigationDock();
         buildClockWidget();
         editDone = actionButton("Готово", () -> setDesktopEditing(false));
         LinearLayout.LayoutParams doneParams = new LinearLayout.LayoutParams(glass.dp(96), glass.dp(44));
@@ -296,15 +305,18 @@ public final class LauncherActivity extends Activity {
         home.addView(editDone, doneParams);
         editDone.setVisibility(View.GONE);
 
-        // Рабочий стол: страницы с сеткой значков, папками и виджетами (как в MIUI / One UI).
+        stackPanel = new LinearLayout(this);
+        stackPanel.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams stackParams = new LinearLayout.LayoutParams(-1, 0, 1f);
+        stackParams.topMargin = glass.dp(10);
+        home.addView(stackPanel, stackParams);
+
         pager = new Pager(this);
         pager.listener = (page, offset) -> updateDots(page);
-        home.addView(pager, margins(0, 10, 0, 0, -1, -1));
-        ((LinearLayout.LayoutParams) pager.getLayoutParams()).height = 0;
-        ((LinearLayout.LayoutParams) pager.getLayoutParams()).weight = 1f;
-        dots = new LinearLayout(this);
-        dots.setGravity(Gravity.CENTER);
-        home.addView(dots, margins(0, 4, 0, 0, -1, 14));
+        stackPanel.addView(pager, new LinearLayout.LayoutParams(-1, 0, 1f));
+        buildPageControls();
+        chooseStackApps = actionButton("Выбрать приложения", this::openStackPicker);
+        stackPanel.addView(chooseStackApps, margins(10, 4, 10, 8, -1, 44));
 
         editActions = new LinearLayout(this);
         editActions.setBackground(glass.panel(24));
@@ -320,8 +332,10 @@ public final class LauncherActivity extends Activity {
         dock.setGravity(Gravity.CENTER);
         dock.setPadding(glass.dp(10), glass.dp(4), glass.dp(10), glass.dp(4));
 
+        root.addView(dock, new FrameLayout.LayoutParams(-1, glass.dp(48), Gravity.BOTTOM));
+        dock.setBackground(glass.panel(26));
+        layoutNavigationDock();
         buildDrawer();
-        buildNavigationDock();
         buildDragBar();
 
         GestureDetector gestures = new GestureDetector(this, new GestureDetector.SimpleOnGestureListener() {
@@ -463,7 +477,7 @@ public final class LauncherActivity extends Activity {
         clockWidget.setGravity(Gravity.CENTER_HORIZONTAL);
         clockWidget.setPadding(glass.dp(14), glass.dp(10), glass.dp(14), glass.dp(10));
         clockWidget.setBackground(glass.panel(26));
-        home.addView(clockWidget, new LinearLayout.LayoutParams(-1, -2));
+        home.addView(clockWidget, margins(0, 8, 0, 0, -1, -2));
 
         TextClock clock = new TextClock(this);
         clock.setFormat24Hour("HH:mm");
@@ -523,9 +537,8 @@ public final class LauncherActivity extends Activity {
         navigationDock.setOrientation(LinearLayout.VERTICAL);
         navigationDock.setPadding(glass.dp(6), 0, glass.dp(6), 0);
         navigationDock.setBackground(glass.panel(26));
-        navigationDock.addView(dock, new LinearLayout.LayoutParams(-1, glass.dp(48)));
 
-        navigationRow = new LinearLayout(this);
+        LinearLayout navigationRow = new LinearLayout(this);
         navigationDock.addView(navigationRow, new LinearLayout.LayoutParams(-1, glass.dp(48)));
         LinearLayout left = new LinearLayout(this);
         navigationRow.addView(left, new LinearLayout.LayoutParams(0, -1, 1f));
@@ -540,8 +553,7 @@ public final class LauncherActivity extends Activity {
         addNavigationButton(right, R.drawable.nav_search, "Поиск", false, () -> openDrawer(true));
         addNavigationButton(right, R.drawable.nav_folders, "Папки", false, this::openFoldersPane);
 
-        root.addView(navigationDock, new FrameLayout.LayoutParams(-1, glass.dp(96), Gravity.BOTTOM));
-        layoutNavigationDock();
+        root.addView(navigationDock, new FrameLayout.LayoutParams(-1, glass.dp(48), Gravity.TOP));
     }
 
     private void addNavigationButton(LinearLayout group, int icon, String label, boolean primary, Runnable action) {
@@ -559,18 +571,21 @@ public final class LauncherActivity extends Activity {
     }
 
     private void layoutNavigationDock() {
-        if (navigationDock == null) {
+        if (dock == null || dock.getParent() == null) {
             return;
         }
-        FrameLayout.LayoutParams dockParams = (FrameLayout.LayoutParams) navigationDock.getLayoutParams();
+        FrameLayout.LayoutParams dockParams = (FrameLayout.LayoutParams) dock.getLayoutParams();
         dockParams.setMargins(glass.dp(18), 0, glass.dp(18), insetBottom + glass.dp(8));
+        FrameLayout.LayoutParams navParams = (FrameLayout.LayoutParams) navigationDock.getLayoutParams();
+        navParams.setMargins(glass.dp(18), insetTop + glass.dp(8), glass.dp(18), 0);
+        navigationDock.setLayoutParams(navParams);
         FrameLayout.LayoutParams contentParams = (FrameLayout.LayoutParams) content.getLayoutParams();
+        contentParams.topMargin = editingDesktop ? insetTop : navParams.topMargin + navParams.height;
         boolean dockVisible = !editingDesktop || dragging;
-        dockParams.height = glass.dp(editingDesktop ? 48 : 96);
         contentParams.bottomMargin = dockVisible ? dockParams.height + dockParams.bottomMargin : 0;
-        navigationDock.setLayoutParams(dockParams);
+        dock.setLayoutParams(dockParams);
         content.setLayoutParams(contentParams);
-        home.setPadding(glass.dp(18), insetTop + glass.dp(26), glass.dp(18),
+        home.setPadding(glass.dp(18), glass.dp(8), glass.dp(18),
                 dockVisible ? glass.dp(6) : insetBottom + glass.dp(14));
     }
 
@@ -593,7 +608,7 @@ public final class LauncherActivity extends Activity {
         foldersPane = new ScrollView(this);
         foldersPane.setFillViewport(true);
         foldersPane.setBackground(glass.panel(28));
-        foldersPane.setPadding(glass.dp(18), insetTop + glass.dp(18), glass.dp(18), glass.dp(16));
+        foldersPane.setPadding(glass.dp(18), glass.dp(18), glass.dp(18), glass.dp(16));
 
         LinearLayout list = new LinearLayout(this);
         list.setOrientation(LinearLayout.VERTICAL);
@@ -641,13 +656,14 @@ public final class LauncherActivity extends Activity {
         editingDesktop = editing;
         clockWidget.setVisibility(editing ? View.GONE : View.VISIBLE);
         editDone.setVisibility(editing ? View.VISIBLE : View.GONE);
-        navigationRow.setVisibility(editing ? View.GONE : View.VISIBLE);
+        navigationDock.setVisibility(editing ? View.GONE : View.VISIBLE);
         updateEditingActions();
     }
 
     private void updateEditingActions() {
         editActions.setVisibility(editingDesktop && !dragging ? View.VISIBLE : View.GONE);
-        navigationDock.setVisibility(editingDesktop && !dragging ? View.GONE : View.VISIBLE);
+        dock.setVisibility(editingDesktop && !dragging ? View.GONE : View.VISIBLE);
+        chooseStackApps.setVisibility(desktop == appStack && !dragging ? View.VISIBLE : View.GONE);
         layoutNavigationDock();
     }
 
@@ -712,7 +728,7 @@ public final class LauncherActivity extends Activity {
     // region Главный экран
 
     private int rows() {
-        return prefs.getInt("rows", 5);
+        return desktop == appStack ? 2 : prefs.getInt("rows", 5);
     }
 
     private boolean allAppsOnDesktop() {
@@ -729,6 +745,16 @@ public final class LauncherActivity extends Activity {
         }
         boolean first = !desktop.initialized();
         desktop.prune(existing);
+        for (Desktop.Item item : desktop.items) {
+            if (item.x + item.spanX > desktop.columns || item.y + item.spanY > desktop.rows) {
+                desktop.reflow();
+                break;
+            }
+        }
+        if (desktop == appStack) {
+            desktop.save();
+            return;
+        }
         List<String> dockKeys = apps.list(DOCK);
         if (first) {
             // Переносим закреплённые из 1.0, потом (в режиме MIUI) все остальные по алфавиту.
@@ -751,6 +777,10 @@ public final class LauncherActivity extends Activity {
     private void renderHome() {
         desktop.columns = columns();
         desktop.rows = rows();
+        chooseStackApps.setVisibility(desktop == appStack && !dragging ? View.VISIBLE : View.GONE);
+        chooseStackApps.setEnabled(!apps.all.isEmpty());
+        chooseStackApps.setText(desktop.items.isEmpty() ? "Выбрать приложения" : "Изменить приложения");
+        stackPanel.setBackground(desktop == appStack ? glass.panel(26) : null);
         int keep = pager.page();
         pager.row.removeAllViews();
         int pageCount = desktop.pages + (dragging ? 1 : 0);
@@ -801,27 +831,86 @@ public final class LauncherActivity extends Activity {
         dock.setOnDragListener(this::onDockDrag);
     }
 
+    private void buildPageControls() {
+        pageControls = new FrameLayout(this);
+        stackPanel.addView(pageControls, margins(6, 2, 6, 0, -1, 44));
+        previousPage = addPageArrow("‹", "Предыдущая страница", -1, Gravity.LEFT);
+        nextPage = addPageArrow("›", "Следующая страница", 1, Gravity.RIGHT);
+        dots = new LinearLayout(this);
+        dots.setGravity(Gravity.CENTER);
+        pageControls.addView(dots, new FrameLayout.LayoutParams(-2, -1, Gravity.CENTER));
+        pageControls.setVisibility(View.GONE);
+    }
+
+    private TextView addPageArrow(String symbol, String label, int direction, int gravity) {
+        TextView arrow = glass.onWall(symbol, 28, false);
+        arrow.setGravity(Gravity.CENTER);
+        arrow.setContentDescription(label);
+        arrow.setBackground(glass.ripple(glass.pill()));
+        arrow.setOnClickListener(v -> pager.setPage(pager.page() + direction, true));
+        pageControls.addView(arrow, new FrameLayout.LayoutParams(glass.dp(44), -1, gravity));
+        return arrow;
+    }
+
     private void updateDots(int current) {
         if (dots == null) {
             return;
         }
         int count = pager.count();
-        if (dots.getChildCount() != count) {
+        pageControls.setVisibility(count > 1 ? View.VISIBLE : View.GONE);
+        previousPage.setEnabled(current > 0);
+        nextPage.setEnabled(current < count - 1);
+        previousPage.setAlpha(previousPage.isEnabled() ? 1f : 0.35f);
+        nextPage.setAlpha(nextPage.isEnabled() ? 1f : 0.35f);
+        int visible = Math.min(7, count);
+        int first = Math.max(0, Math.min(current - 3, count - visible));
+        if (dots.getChildCount() != visible) {
             dots.removeAllViews();
-            for (int i = 0; i < count; i++) {
+            for (int i = 0; i < visible; i++) {
                 View dot = new View(this);
                 LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(glass.dp(7), glass.dp(7));
                 params.setMargins(glass.dp(4), 0, glass.dp(4), 0);
                 dots.addView(dot, params);
             }
         }
-        for (int i = 0; i < count; i++) {
-            android.graphics.drawable.GradientDrawable shape = new android.graphics.drawable.GradientDrawable();
-            shape.setShape(android.graphics.drawable.GradientDrawable.OVAL);
-            shape.setColor(i == current ? Color.WHITE : 0x66FFFFFF);
+        for (int i = 0; i < visible; i++) {
+            GradientDrawable shape = new GradientDrawable();
+            shape.setShape(GradientDrawable.OVAL);
+            shape.setColor(first + i == current ? Color.WHITE : 0x66FFFFFF);
             dots.getChildAt(i).setBackground(shape);
         }
-        dots.setVisibility(count > 1 ? View.VISIBLE : View.INVISIBLE);
+        dots.setContentDescription("Страница " + (current + 1) + " из " + count);
+    }
+
+    private void openStackPicker() {
+        List<Apps.App> options = new ArrayList<>(apps.all);
+        String[] names = new String[options.size()];
+        boolean[] checked = new boolean[options.size()];
+        for (int i = 0; i < options.size(); i++) {
+            Apps.App app = options.get(i);
+            names[i] = app.label + (app.isWork() ? " · рабочий профиль" : "");
+            checked[i] = appStack.containsApp(app.key);
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("Приложения на главной")
+                .setMultiChoiceItems(names, checked, (dialog, index, enabled) -> checked[index] = enabled)
+                .setNegativeButton("Отмена", null)
+                .setPositiveButton("Готово", (dialog, which) -> {
+                    java.util.Set<String> selected = new java.util.HashSet<>();
+                    for (int i = 0; i < options.size(); i++) {
+                        if (checked[i] && apps.find(options.get(i).key) != null) {
+                            selected.add(options.get(i).key);
+                        }
+                    }
+                    appStack.prune(selected);
+                    for (Apps.App app : options) {
+                        if (selected.contains(app.key) && !appStack.containsApp(app.key)) {
+                            appStack.addApp(app.key, 0);
+                        }
+                    }
+                    appStack.save();
+                    renderHome();
+                }).show();
     }
 
     private View itemView(Desktop.Item item) {
@@ -1970,15 +2059,20 @@ public final class LauncherActivity extends Activity {
             prefs.edit().putInt("columns", value).apply();
             applyLayoutSettings();
         });
-        choiceRow(panel, "Ряды", new String[]{"4", "5", "6", "7"}, new int[]{4, 5, 6, 7}, rows(), value -> {
+        choiceRow(panel, "Ряды обычного стола", new String[]{"4", "5", "6", "7"}, new int[]{4, 5, 6, 7}, prefs.getInt("rows", 5), value -> {
             prefs.edit().putInt("rows", value).apply();
             applyLayoutSettings();
         });
-        choiceRow(panel, "Стиль стола", new String[]{"MIUI: все на столе", "Pixel: меню"}, new int[]{1, 0}, allAppsOnDesktop() ? 1 : 0, value -> {
-            prefs.edit().putBoolean("allOnDesktop", value == 1).apply();
-            if (value == 1) {
-                syncDesktop();
+        int style = desktop == appStack ? 2 : allAppsOnDesktop() ? 1 : 0;
+        choiceRow(panel, "Стиль стола", new String[]{"Подборка", "Все на столе", "Меню"}, new int[]{2, 1, 0}, style, value -> {
+            SharedPreferences.Editor settings = prefs.edit().putBoolean("useAppStack", value == 2);
+            if (value != 2) {
+                settings.putBoolean("allOnDesktop", value == 1);
             }
+            settings.apply();
+            desktop = value == 2 ? appStack : classicDesktop;
+            pager.setPage(0, false);
+            syncDesktop();
             renderHome();
         });
         choiceRow(panel, "Размер значков", new String[]{"S", "M", "L"}, new int[]{46, 54, 62}, prefs.getInt("iconSize", 54), value -> {
@@ -2099,6 +2193,8 @@ public final class LauncherActivity extends Activity {
         drawer.setBackground(glass.panel(34));
         clockWidget.setBackground(glass.panel(26));
         navigationDock.setBackground(glass.panel(26));
+        dock.setBackground(glass.panel(26));
+        stackPanel.setBackground(desktop == appStack ? glass.panel(26) : null);
         editActions.setBackground(glass.panel(24));
         search.setBackground(glass.pill());
     }
